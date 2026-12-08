@@ -7,6 +7,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
 
   constructor() {
     super({
+      // Raw Aadhaar must never leave the database (legacy rows may still hold it).
+      omit: { driver: { aadhaarNumber: true } },
       log: [
         { level: 'query', emit: 'event' },
         { level: 'error', emit: 'stdout' },

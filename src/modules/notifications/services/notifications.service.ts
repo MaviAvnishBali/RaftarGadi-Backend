@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { NotificationsRepository } from '../repositories/notifications.repository';
 import { FcmService } from './fcm.service';
+import { UsersService } from '../../users/services/users.service';
 import { PaginationDto } from '../../../common/dto/pagination.dto';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
@@ -12,17 +13,32 @@ export class NotificationsService {
   constructor(
     private readonly notificationsRepo: NotificationsRepository,
     private readonly fcmService: FcmService,
+    private readonly usersService: UsersService,
     @InjectQueue('notification-queue') private readonly notificationQueue: Queue,
   ) {}
+
+  async registerFcmToken(userId: string, token: string): Promise<void> {
+    await this.usersService.updateFcmToken(userId, token);
+    this.logger.log(`Updated FCM token for user ${userId}`);
+  }
 
   async sendPushNotification(userId: string, title: string, body: string, metadata?: object) {
     const notification = await this.notificationsRepo.create({
       userId,
       title,
       body,
-      type: 'PUSH',
-      metadata: metadata ? JSON.parse(JSON.stringify(metadata)) : null,
+      channel: 'PUSH',
+      metadata: metadata ? JSON.parse(JSON.stringify(metadata)) : undefined,
     });
+
+    try {
+      const user = await this.usersService.findById(userId);
+      if (user?.fcmToken) {
+        await this.fcmService.sendPush(user.fcmToken, title, body, metadata as Record<string, any>);
+      }
+    } catch (err) {
+      this.logger.warn(`Direct FCM dispatch failed for user ${userId}: ${err}`);
+    }
 
     await this.notificationQueue.add('send-push', {
       userId,
@@ -39,7 +55,7 @@ export class NotificationsService {
       userId,
       title: 'SMS',
       body: message,
-      type: 'SMS',
+      channel: 'SMS',
     });
 
     this.logger.log(`Sending SMS to user ${userId}: ${message}`);
@@ -51,7 +67,7 @@ export class NotificationsService {
       userId,
       title: subject,
       body,
-      type: 'EMAIL',
+      channel: 'EMAIL',
     });
 
     this.logger.log(`Sending Email to user ${userId}: ${subject}`);

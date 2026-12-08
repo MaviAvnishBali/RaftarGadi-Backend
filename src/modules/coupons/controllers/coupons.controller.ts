@@ -5,8 +5,9 @@ import { CreateCouponDto } from '../dto/create-coupon.dto';
 import { UpdateCouponDto } from '../dto/update-coupon.dto';
 import { ValidateCouponDto } from '../dto/validate-coupon.dto';
 import { PaginationDto } from '../../../common/dto/pagination.dto';
-import { Roles, Permissions } from '../../../common/decorators';
+import { Roles, Permissions, CurrentUser } from '../../../common/decorators';
 import { Role, Permission } from '../../../common/enums';
+import { Throttle } from '@nestjs/throttler';
 
 @ApiTags('Coupons')
 @ApiBearerAuth('access-token')
@@ -15,21 +16,31 @@ export class CouponsController {
   constructor(private readonly couponsService: CouponsService) {}
 
   @Post('validate')
-  @Roles(Role.CUSTOMER, Role.DRIVER, Role.ADMIN, Role.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Validate a coupon' })
-  async validateCoupon(@Body() dto: ValidateCouponDto) {
-    return this.couponsService.validateCoupon(dto.code, dto.bookingAmount);
+  @Roles(Role.CUSTOMER)
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Check a promo code' })
+  async validateCoupon(@CurrentUser('sub') userId: string, @Body() dto: ValidateCouponDto) {
+    return this.couponsService.validateForUser(userId, dto.code, dto.bookingAmount, dto.vehicleTypeId);
   }
 
-  @Get('active')
-  @Roles(Role.CUSTOMER, Role.DRIVER, Role.ADMIN, Role.SUPER_ADMIN)
-  @ApiOperation({ summary: 'List active coupons' })
-  async getActiveCoupons() {
-    return this.couponsService.getActiveCoupons();
+  @Get('mine')
+  @Roles(Role.CUSTOMER)
+  @ApiOperation({ summary: 'Offers the signed-in customer can use' })
+  async getMyOffers(@CurrentUser('sub') userId: string) {
+    return this.couponsService.offersFor(userId);
+  }
+
+  @Get(':id/trips')
+  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Permissions(Permission.COUPON_MANAGE)
+  @ApiOperation({ summary: 'Bookings that used an offer' })
+  async getTrips(@Param('id') id: string) {
+    return this.couponsService.getTrips(id);
   }
 
   @Get()
   @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Permissions(Permission.COUPON_MANAGE)
   @ApiOperation({ summary: 'List all coupons' })
   async getCoupons(@Query() query: PaginationDto) {
     return this.couponsService.getCoupons(query);

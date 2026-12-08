@@ -1,6 +1,8 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { VehiclesRepository } from '../repositories/vehicles.repository';
 import { CreateVehicleTypeDto } from '../dto/create-vehicle-type.dto';
+import { UpdateVehicleTypeDto } from '../dto/update-vehicle-type.dto';
+import { BOOKABLE_VEHICLE_TYPE } from '../bookable';
 import { RegisterVehicleDto } from '../dto/register-vehicle.dto';
 import { UpdateVehicleDto } from '../dto/update-vehicle.dto';
 import { PrismaService } from '../../../database/prisma.service';
@@ -25,6 +27,8 @@ export class VehiclesService {
       const count = await this.prisma.vehicleType.count();
       typeData.sortOrder = count;
     }
+    // New goods four-wheelers pay tolls unless the admin says otherwise.
+    typeData.tollMultiplier ??= (typeData.category ?? 'FOUR_WHEELER') === 'FOUR_WHEELER' ? 1.6 : 0;
     const vehicleType = await this.vehiclesRepo.createType(typeData);
 
     const base = baseFare ?? 100;
@@ -50,10 +54,55 @@ export class VehiclesService {
     return vehicleType;
   }
 
-  async updateVehicleType(id: string, dto: any) {
-    return this.prisma.vehicleType.update({
-      where: { id },
-      data: dto,
+  async updateVehicleType(id: string, dto: UpdateVehicleTypeDto) {
+    const { baseFare, perKmCharge, perMinCharge, minimumFare, ...typeData } = dto;
+    const rates = Object.fromEntries(
+      Object.entries({ baseFare, perKmCharge, perMinCharge, minimumFare }).filter(
+        ([, value]) => value !== undefined,
+      ),
+    );
+
+    return this.prisma.$transaction(async (tx) => {
+      const rule = await tx.pricingRule.findFirst({
+        where: { vehicleTypeId: id, city: 'default', isActive: true },
+        orderBy: { effectiveFrom: 'desc' },
+      });
+      if (rule) {
+        if (Object.keys(rates).length) {
+          await tx.pricingRule.update({ where: { id: rule.id }, data: rates });
+        }
+      } else if (baseFare !== undefined && perKmCharge !== undefined) {
+        await tx.pricingRule.create({
+          data: {
+            vehicleTypeId: id,
+            city: 'default',
+            baseFare,
+            perKmCharge,
+            perMinCharge: perMinCharge ?? 0,
+            minimumFare: minimumFare ?? baseFare,
+            platformFeePercent: 10.0,
+            taxPercent: 5.0,
+            effectiveFrom: new Date(),
+          },
+        });
+      } else if (typeData.isActive) {
+        throw new AppException('PRICE_REQUIRED', 'Set a price before switching this vehicle on.', 400);
+      }
+      return tx.vehicleType.update({ where: { id }, data: typeData });
+    });
+  }
+
+  async getAllVehicleTypes() {
+    return this.prisma.vehicleType.findMany({
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+      include: {
+        pricingRules: {
+          where: { city: 'default', isActive: true },
+          orderBy: { effectiveFrom: 'desc' },
+          take: 1,
+        },
+        _count: { select: { vehicles: true } },
+      },
     });
   }
 
@@ -72,55 +121,81 @@ export class VehiclesService {
       });
     }
 
-    // Resolve vehicleTypeId to a valid database UUID
-    let targetTypeId = dto.vehicleTypeId;
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dto.vehicleTypeId);
-    
-    if (!isUuid) {
-      // Find matching type by name keyword (e.g. 2-wheeler, bike, tata ace)
-      const matchingType = await this.prisma.vehicleType.findFirst({
+    await this.assertBookable(dto.vehicleTypeId);
+    const registrationNumber = dto.registrationNumber.toUpperCase().trim();
+
+    const existingVehicle = await this.vehiclesRepo.findByDriverId(driver.id);
+    if (!existingVehicle) {
+      return this.vehiclesRepo.createVehicle(driver.id, dto);
+    }
+
+    return this.saveVehicle(driver, existingVehicle, {
+      vehicleTypeId: dto.vehicleTypeId,
+      registrationNumber,
+      model: dto.model,
+      bodyType: dto.bodyType,
+      color: dto.color,
+      manufactureYear: dto.manufactureYear,
+    });
+  }
+
+  private async assertBookable(vehicleTypeId: string) {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vehicleTypeId);
+    const type = isUuid
+      ? await this.prisma.vehicleType.findFirst({
+          where: { id: vehicleTypeId, ...BOOKABLE_VEHICLE_TYPE },
+        })
+      : null;
+    if (!type) {
+      throw new AppException(
+        'VEHICLE_TYPE_UNAVAILABLE',
+        'This vehicle type is not available. Please choose another.',
+        400,
+      );
+    }
+  }
+
+  /** A different vehicle type has to be checked again before the driver takes trips. */
+  private async saveVehicle(
+    driver: { id: string; kycStatus: string; status: string },
+    current: { id: string; vehicleTypeId: string },
+    data: UpdateVehicleDto,
+  ) {
+    const typeChanged = !!data.vehicleTypeId && data.vehicleTypeId !== current.vehicleTypeId;
+    if (typeChanged && driver.kycStatus === 'APPROVED') {
+      const activeTrips = await this.prisma.booking.count({
         where: {
-          OR: [
-            { name: { contains: '2-Wheeler', mode: 'insensitive' } },
-            { name: { contains: dto.vehicleTypeId, mode: 'insensitive' } },
-          ],
+          driverId: driver.id,
+          status: { in: ['DRIVER_ASSIGNED', 'DRIVER_ARRIVING', 'DRIVER_ARRIVED', 'TRIP_STARTED'] },
         },
       });
-      if (matchingType) {
-        targetTypeId = matchingType.id;
-      } else {
-        const firstType = await this.prisma.vehicleType.findFirst({ orderBy: { sortOrder: 'asc' } });
-        if (firstType) targetTypeId = firstType.id;
+      if (activeTrips > 0) {
+        throw new AppException('TRIP_IN_PROGRESS', 'Finish your current trip before changing vehicle.', 409);
       }
-    }
-
-    const payload = {
-      ...dto,
-      vehicleTypeId: targetTypeId,
-    };
-
-    // If driver already has a vehicle registered, update it
-    const existingVehicle = await this.vehiclesRepo.findByDriverId(driver.id);
-    if (existingVehicle) {
-      return this.vehiclesRepo.updateVehicle(existingVehicle.id, {
-        vehicleTypeId: targetTypeId,
-        registrationNumber: dto.registrationNumber.toUpperCase().trim(),
-        model: dto.model,
-        bodyType: dto.bodyType,
-        color: dto.color,
-        manufactureYear: dto.manufactureYear,
+      await this.prisma.driver.update({
+        where: { id: driver.id },
+        data: {
+          kycStatus: 'SUBMITTED',
+          isAvailable: false,
+          ...(driver.status === 'ONLINE' ? { status: 'OFFLINE' as const } : {}),
+        },
       });
     }
-
-    return this.vehiclesRepo.createVehicle(driver.id, payload);
+    return this.vehiclesRepo.updateVehicle(current.id, data);
   }
 
-  async updateVehicle(vehicleId: string, dto: UpdateVehicleDto) {
-    return this.vehiclesRepo.updateVehicle(vehicleId, dto);
+  async updateVehicle(userId: string, vehicleId: string, dto: UpdateVehicleDto) {
+    const vehicle = await this.vehiclesRepo.findById(vehicleId);
+    if (!vehicle || vehicle.driver.userId !== userId) throw AppException.forbidden();
+    if (dto.vehicleTypeId && dto.vehicleTypeId !== vehicle.vehicleTypeId) {
+      await this.assertBookable(dto.vehicleTypeId);
+    }
+    return this.saveVehicle(vehicle.driver, vehicle, dto);
   }
 
-  async getDriverVehicle(driverId: string) {
-    return this.vehiclesRepo.findByDriverId(driverId);
+  async getDriverVehicle(userId: string) {
+    const driver = await this.prisma.driver.findUnique({ where: { userId } });
+    return driver ? this.vehiclesRepo.findByDriverId(driver.id) : null;
   }
 
   async findById(id: string) {
@@ -138,7 +213,7 @@ export class VehiclesService {
 
     // 1. Fetch all active vehicle types from PostgreSQL database
     const allVehicleTypes = await this.prisma.vehicleType.findMany({
-      where: { isActive: true },
+      where: BOOKABLE_VEHICLE_TYPE,
       orderBy: { sortOrder: 'asc' },
     });
 

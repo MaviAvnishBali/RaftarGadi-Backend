@@ -123,7 +123,7 @@ describe('WalletsService', () => {
       mockWalletsRepository.getWalletByDriverId.mockResolvedValueOnce(mockWallet);
       mockPrismaTx.driverWallet.updateMany.mockResolvedValueOnce({ count: 0 });
 
-      await expect(service.processWithdrawal('driver-123', 150)).rejects.toThrow(AppException);
+      await expect(service.processWithdrawal('driver-123', 150, { upiId: 'a@upi' })).rejects.toThrow(AppException);
     });
 
     it('should succeed with sufficient balance', async () => {
@@ -132,13 +132,14 @@ describe('WalletsService', () => {
       mockPrismaTx.driverWallet.findUnique.mockResolvedValueOnce({ ...mockWallet, balance: 50 });
       mockPrismaTx.walletTransaction.create.mockResolvedValueOnce({ id: 'tx-3' });
 
-      await service.processWithdrawal('driver-123', 50);
+      await service.processWithdrawal('driver-123', 100, { upiId: 'a@upi' });
 
       expect(mockPrismaTx.driverWallet.updateMany).toHaveBeenCalledWith({
-        where: { id: mockWallet.id, balance: { gte: 50 } },
+        where: { id: mockWallet.id, balance: { gte: 100 } },
         data: {
-          balance: { decrement: 50 },
-          totalWithdrawn: { increment: 50 },
+          balance: { decrement: 100 },
+          totalWithdrawn: { increment: 100 },
+          upiId: 'a@upi',
         },
       });
     });

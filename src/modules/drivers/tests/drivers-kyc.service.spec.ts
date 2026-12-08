@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { DriversService } from '../services/drivers.service';
 import { DriversRepository } from '../repositories/drivers.repository';
 import { KycVerificationService } from '../services/kyc-verification.service';
+import { UlipService } from '../services/ulip.service';
 import { RedisService } from '../../../config/redis.service';
 
 describe('DriversService - KYC Submission', () => {
@@ -30,6 +31,7 @@ describe('DriversService - KYC Submission', () => {
       providers: [
         DriversService,
         KycVerificationService,
+        { provide: UlipService, useValue: { verifyLicense: async () => ({ status: 'UNAVAILABLE' }) } },
         { provide: DriversRepository, useValue: repo },
         { provide: RedisService, useValue: redisService },
       ],
@@ -67,9 +69,10 @@ describe('DriversService - KYC Submission', () => {
       expect.objectContaining({
         licenseNumber: 'DL1420110012345',
         maskedAadhaar: 'XXXXXXXX5678',
-        aadhaarNumber: '548912345678',
+        aadhaarNumber: null, // raw Aadhaar is never stored
         aadhaarName: 'Ramesh Kumar',
         kycStatus: 'SUBMITTED',
+        isLicenseVerified: false,
       }),
     );
   });

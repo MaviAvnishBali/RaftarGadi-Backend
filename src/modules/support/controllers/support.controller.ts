@@ -1,3 +1,4 @@
+import { ForbiddenException } from '@nestjs/common';
 import { Controller, Post, Get, Patch, Body, Param, Query } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation, ApiQuery } from '@nestjs/swagger';
 import { SupportService } from '../services/support.service';
@@ -88,8 +89,11 @@ export class SupportController {
 
   @Get('tickets/:id')
   @ApiOperation({ summary: 'Get a specific ticket' })
-  async getTicketById(@Param('id') id: string) {
-    return this.supportService.getTicketById(id);
+  async getTicketById(@CurrentUser() user: any, @Param('id') id: string) {
+    const ticket = await this.supportService.getTicketById(id);
+    const isStaff = user.role === Role.ADMIN || user.role === Role.SUPER_ADMIN;
+    if (!isStaff && ticket.userId !== user.sub) throw new ForbiddenException();
+    return ticket;
   }
 
   @Patch('tickets/:id')

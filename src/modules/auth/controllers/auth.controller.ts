@@ -2,9 +2,12 @@ import { Controller, Post, Body, Get, Req, Ip } from '@nestjs/common';
 import { AuthService } from '../services/auth.service';
 import { SendOtpDto } from '../dto/send-otp.dto';
 import { VerifyOtpDto } from '../dto/verify-otp.dto';
+import { GoogleLoginDto } from '../dto/google-login.dto';
 import { RefreshTokenDto } from '../dto/refresh-token.dto';
 import { Public, CurrentUser } from '@common/decorators';
+import { Throttle } from '@nestjs/throttler';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
+import { AddPhoneDto } from '../dto/add-phone.dto';
 
 @ApiTags('Auth')
 @Controller({ version: '1', path: 'auth' })
@@ -13,6 +16,7 @@ export class AuthController {
 
   @Public()
   @Post('send-otp')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiOperation({ summary: 'Send OTP to phone' })
   @ApiResponse({ status: 200, description: 'OTP sent successfully' })
   async sendOtp(@Body() sendOtpDto: SendOtpDto) {
@@ -21,6 +25,7 @@ export class AuthController {
 
   @Public()
   @Post('verify-otp')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({ summary: 'Verify OTP and login' })
   @ApiResponse({ status: 200, description: 'User authenticated successfully' })
   async verifyOtp(@Body() verifyOtpDto: VerifyOtpDto, @Ip() ip: string) {
@@ -29,6 +34,26 @@ export class AuthController {
       verifyOtpDto.otp,
       verifyOtpDto.role as any,
       verifyOtpDto.deviceInfo,
+      ip,
+    );
+  }
+
+  @Post('phone')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Add a verified phone number to a Google account' })
+  async addPhone(@CurrentUser('sub') userId: string, @Body() dto: AddPhoneDto) {
+    return this.authService.addPhone(userId, dto.phone, dto.otp);
+  }
+
+  @Public()
+  @Post('google')
+  @ApiOperation({ summary: 'Authenticate with Google / Firebase ID token' })
+  @ApiResponse({ status: 200, description: 'User authenticated via Google' })
+  async googleLogin(@Body() dto: GoogleLoginDto, @Ip() ip: string) {
+    return this.authService.googleLogin(
+      dto.idToken,
+      dto.role as any,
+      dto.deviceInfo,
       ip,
     );
   }

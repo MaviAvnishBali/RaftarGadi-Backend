@@ -101,19 +101,13 @@ describe('PricingService', () => {
       expect(result.surgeAmount).toBe(95);
     });
 
-    it('should apply 10% discount if couponCode provided', async () => {
+    it('should not discount for an unvalidated couponCode', async () => {
       mockPricingRepository.getActiveRule.mockResolvedValueOnce(mockRule);
 
-      const dto = { vehicleTypeId: 'v1', distanceKm: 10, durationMin: 20, couponCode: 'SAVE10' };
-      // initial sub = 190
-      // discount = 19
-      // platFee = (190 - 19) * 0.05 = 8.55
-      // tax = (190 - 19 + 8.55) * 0.05 = 8.98
-      // total = 171 + 8.55 + 8.98 = 188.53
+      const dto = { vehicleTypeId: 'v1', distanceKm: 10, durationMin: 20, couponCode: 'ANYTHING' };
       const result = await service.calculateEstimatedFare(dto);
 
-      expect(result.discountAmount).toBe(19);
-      expect(result.totalFare).toBe(188.53);
+      expect(result.discountAmount).toBe(0);
     });
 
     it('should calculate correctly with zero distance', async () => {

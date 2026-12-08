@@ -32,6 +32,16 @@ export class LocationsController {
       throw new AppException('NOT_FOUND', 'Driver profile not found', 404);
     }
 
+    if (dto.bookingId) {
+      const booking = await this.prisma.booking.findUnique({
+        where: { id: dto.bookingId },
+        select: { driverId: true },
+      });
+      if (booking?.driverId !== driver.id) {
+        throw new AppException('AUTHZ_FORBIDDEN', 'Not your booking', HttpStatus.FORBIDDEN);
+      }
+    }
+
     await this.locationsService.updateDriverLocation(
       driver.id,
       dto.latitude,

@@ -1,6 +1,9 @@
+jest.mock('../../notifications/services/fcm.service', () => ({ FcmService: class {} }));
 import { UserRole } from '@prisma/client';
 import { Test, TestingModule } from '@nestjs/testing';
+import { SmsService } from '../services/sms.service';
 import { AuthService } from '../services/auth.service';
+import { FcmService } from '../../notifications/services/fcm.service';
 import { UsersService } from '../../users/services/users.service';
 import { JwtService } from '@nestjs/jwt';
 import { RedisService } from '@config/redis.service';
@@ -26,6 +29,8 @@ describe('AuthService', () => {
     set: jest.fn(),
     get: jest.fn(),
     del: jest.fn(),
+    incr: jest.fn().mockResolvedValue(1),
+    expire: jest.fn(),
   };
 
   const mockAppConfigService = {
@@ -46,10 +51,17 @@ describe('AuthService', () => {
     },
   };
 
+  // A developer's .env may select Twilio; these tests cover the locally generated code.
+  beforeAll(() => {
+    process.env.SMS_PROVIDER = 'console';
+  });
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AuthService,
+        SmsService,
+        { provide: FcmService, useValue: {} },
         { provide: UsersService, useValue: mockUsersService },
         { provide: JwtService, useValue: mockJwtService },
         { provide: RedisService, useValue: mockRedisService },
@@ -70,7 +82,15 @@ describe('AuthService', () => {
       const result = await service.sendOtp('9999999999');
       expect(result.message).toBe('OTP sent successfully');
       expect(mockRedisService.set).toHaveBeenCalledWith('otp:9999999999', expect.any(String), 300);
-      expect(mockRedisService.del).toHaveBeenCalledWith('otp_attempts:9999999999');
+      expect(mockRedisService.del).not.toHaveBeenCalledWith('otp_attempts:9999999999');
+    });
+  });
+
+  describe('sendOtp limit', () => {
+    it('should refuse the 6th code for one phone within the window', async () => {
+      mockRedisService.incr.mockResolvedValueOnce(6);
+      await expect(service.sendOtp('9999999999')).rejects.toThrow('Too many OTP requests');
+      expect(mockRedisService.set).not.toHaveBeenCalled();
     });
   });
 

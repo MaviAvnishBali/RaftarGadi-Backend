@@ -4,7 +4,8 @@
 // ─────────────────────────────────────────────────────────────
 
 generator client {
-  provider = "prisma-client-js"
+  provider        = "prisma-client-js"
+  previewFeatures = ["omitApi"]
 }
 
 datasource db {
@@ -199,10 +200,11 @@ model Customer {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
-  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  bookings         Booking[]
-  ratings          Rating[]
+  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookings          Booking[]
+  ratings           Rating[]
   couponRedemptions CouponRedemption[]
+  wallet            CustomerWallet?
 
   @@map("customers")
 }
@@ -228,6 +230,10 @@ model Driver {
   avgRating            Float        @default(0) @map("avg_rating")
   totalTrips    Int          @default(0) @map("total_trips")
   isAvailable   Boolean      @default(false) @map("is_available")
+  homeAddress   String?      @map("home_address") @db.VarChar(500)
+  homeLat       Float?       @map("home_lat")
+  homeLng       Float?       @map("home_lng")
+  goHomeModeEnabled Boolean  @default(false) @map("go_home_mode_enabled")
   createdAt     DateTime     @default(now()) @map("created_at")
   updatedAt     DateTime     @updatedAt @map("updated_at")
 
@@ -262,9 +268,18 @@ model DriverDocument {
 
 // ─── Vehicles ─────────────────────────────────────────────
 
+enum VehicleCategory {
+  TWO_WHEELER
+  THREE_WHEELER
+  FOUR_WHEELER
+}
+
 model VehicleType {
   id          String   @id @default(uuid()) @db.Uuid
   name        String   @unique @db.VarChar(100)
+  category    VehicleCategory @default(FOUR_WHEELER)
+  /// Times the car toll that this vehicle pays; 0 means exempt.
+  tollMultiplier Float @default(0) @map("toll_multiplier")
   description String?  @db.VarChar(500)
   maxWeightKg Float?   @map("max_weight_kg")
   dimensions  String?  @db.VarChar(100)
@@ -345,6 +360,11 @@ model Booking {
   surgeMultiplier Float        @default(1.0) @map("surge_multiplier")
   platformFee     Float?       @map("platform_fee")
   taxAmount       Float?       @map("tax_amount")
+  /// File name of the driver's delivery photo, required to complete the trip.
+  proofPhoto      String?      @map("proof_photo") @db.VarChar(80)
+  proofTakenAt    DateTime?    @map("proof_taken_at")
+  /// Included in estimatedFare/finalFare; passed to the driver without commission.
+  tollAmount      Float        @default(0) @map("toll_amount")
   discountAmount  Float        @default(0) @map("discount_amount")
   couponId        String?      @map("coupon_id") @db.Uuid
 
@@ -383,6 +403,7 @@ model Booking {
   @@index([status])
   @@index([createdAt])
   @@index([bookingNumber])
+  @@index([couponId])
   @@map("bookings")
 }
 
@@ -429,8 +450,11 @@ model PricingRule {
   minimumFare       Float     @map("minimum_fare")
   platformFeePercent Float    @map("platform_fee_percent")
   taxPercent        Float     @map("tax_percent")
-  surgeMultiplier   Float     @default(1.0) @map("surge_multiplier")
-  isActive          Boolean   @default(true) @map("is_active")
+  surgeMultiplier      Float     @default(1.0) @map("surge_multiplier")
+  freeLoadingMinutes   Int       @default(15) @map("free_loading_minutes")
+  freeUnloadingMinutes Int       @default(15) @map("free_unloading_minutes")
+  waitingChargePerMin  Float     @default(2.0) @map("waiting_charge_per_min")
+  isActive             Boolean   @default(true) @map("is_active")
   effectiveFrom     DateTime  @map("effective_from")
   effectiveTo       DateTime? @map("effective_to")
   createdAt         DateTime  @default(now()) @map("created_at")
@@ -474,6 +498,8 @@ model DriverWallet {
   balance        Float    @default(0)
   totalEarned    Float    @default(0) @map("total_earned")
   totalWithdrawn Float    @default(0) @map("total_withdrawn")
+  upiId          String?  @map("upi_id") @db.VarChar(100)
+  bankAccount    String?  @map("bank_account") @db.VarChar(100)
   createdAt      DateTime @default(now()) @map("created_at")
   updatedAt      DateTime @updatedAt @map("updated_at")
 
@@ -481,6 +507,70 @@ model DriverWallet {
   transactions WalletTransaction[]
 
   @@map("driver_wallets")
+}
+
+model CustomerWallet {
+  id            String   @id @default(uuid()) @db.Uuid
+  customerId    String   @unique @map("customer_id") @db.Uuid
+  balance       Float    @default(0)
+  totalCredited Float    @default(0) @map("total_credited")
+  totalSpent    Float    @default(0) @map("total_spent")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  customer     Customer                    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  transactions CustomerWalletTransaction[]
+
+  @@map("customer_wallets")
+}
+
+model CustomerWalletTransaction {
+  id           String                  @id @default(uuid()) @db.Uuid
+  walletId     String                  @map("wallet_id") @db.Uuid
+  referenceId  String?                 @map("reference_id") @db.Uuid
+  type         WalletTransactionType
+  amount       Float
+  balanceAfter Float                   @map("balance_after")
+  description  String?                 @db.VarChar(500)
+  status       WalletTransactionStatus @default(COMPLETED)
+  createdAt    DateTime                @default(now()) @map("created_at")
+
+  wallet CustomerWallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  @@index([walletId, createdAt])
+  @@map("customer_wallet_transactions")
+}
+
+model IncentivePlan {
+  id          String   @id @default(uuid()) @db.Uuid
+  title       String   @db.VarChar(150)
+  description String?  @db.VarChar(500)
+  period      String   @default("DAILY") @db.VarChar(20)
+  targetTrips Int      @map("target_trips")
+  bonusAmount Float    @map("bonus_amount")
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  payouts DriverIncentivePayout[]
+
+  @@map("incentive_plans")
+}
+
+model DriverIncentivePayout {
+  id             String   @id @default(uuid()) @db.Uuid
+  planId         String   @map("plan_id") @db.Uuid
+  driverId       String   @map("driver_id") @db.Uuid
+  periodKey      String   @map("period_key") @db.VarChar(30)
+  tripsCompleted Int      @map("trips_completed")
+  bonusAmount    Float    @map("bonus_amount")
+  awardedAt      DateTime @default(now()) @map("awarded_at")
+
+  plan IncentivePlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@unique([planId, driverId, periodKey])
+  @@index([driverId, periodKey])
+  @@map("driver_incentive_payouts")
 }
 
 model WalletTransaction {
@@ -533,6 +623,10 @@ model Coupon {
   maxDiscount      Float?       @map("max_discount")
   minBookingAmount Float?       @map("min_booking_amount")
   maxUses          Int?         @map("max_uses")
+  perCustomerLimit Int          @default(1) @map("per_customer_limit")
+  firstRideOnly    Boolean      @default(false) @map("first_ride_only")
+  budget           Float?
+  vehicleTypeIds   String[]     @default([]) @map("vehicle_type_ids")
   currentUses      Int          @default(0) @map("current_uses")
   isActive         Boolean      @default(true) @map("is_active")
   validFrom        DateTime     @map("valid_from")

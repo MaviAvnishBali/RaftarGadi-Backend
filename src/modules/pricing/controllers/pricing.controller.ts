@@ -17,6 +17,7 @@ import { UpdatePricingRuleDto } from '../dto/update-pricing-rule.dto';
 import { PaginationDto } from '../../../common/dto/pagination.dto';
 import { Public, Permissions } from '../../../common/decorators';
 import { Permission } from '../../../common/enums';
+import { Throttle } from '@nestjs/throttler';
 
 @ApiTags('Pricing')
 @ApiBearerAuth('access-token')
@@ -26,6 +27,7 @@ export class PricingController {
 
   @Public()
   @Post('estimate')
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Calculate fare estimate' })
   async estimateFare(@Body() dto: CalculateFareDto) {

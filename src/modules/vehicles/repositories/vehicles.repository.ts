@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../database/prisma.service';
+import { BOOKABLE_VEHICLE_TYPE } from '../bookable';
 
 @Injectable()
 export class VehiclesRepository {
@@ -11,7 +12,7 @@ export class VehiclesRepository {
 
   async findTypes() {
     return this.prisma.vehicleType.findMany({
-      where: { isActive: true },
+      where: BOOKABLE_VEHICLE_TYPE,
       orderBy: { sortOrder: 'asc' },
     });
   }

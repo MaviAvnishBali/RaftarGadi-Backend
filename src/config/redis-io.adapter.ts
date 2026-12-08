@@ -19,6 +19,9 @@ export class RedisIoAdapter extends IoAdapter {
       });
 
       const subClient = pubClient.duplicate();
+      for (const c of [pubClient, subClient]) {
+        c.on('error', (err) => this.logger.error(`Redis adapter error: ${err.message}`));
+      }
 
       this.adapterConstructor = createAdapter(pubClient, subClient);
       this.logger.log(`Clustered RedisIoAdapter connected to ${host}:${port}`);

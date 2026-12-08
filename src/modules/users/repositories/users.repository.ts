@@ -14,8 +14,15 @@ export class UsersRepository {
     return this.prisma.user.findUnique({ where: { phone } });
   }
 
+  async findByEmail(email: string): Promise<User | null> {
+    return this.prisma.user.findFirst({ where: { email } });
+  }
+
   async create(data: Prisma.UserCreateInput): Promise<User> {
-    return this.prisma.user.create({ data });
+    // A customer needs a profile row from signup: admin lists and wallets read that table.
+    return this.prisma.user.create({
+      data: data.role === 'CUSTOMER' ? { ...data, customer: { create: {} } } : data,
+    });
   }
 
   async update(id: string, data: Prisma.UserUpdateInput): Promise<User> {

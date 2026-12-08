@@ -9,6 +9,8 @@ import { RequestIdMiddleware } from './common/middleware/request-id.middleware';
 import { AppConfigModule } from './config/config.module';
 import { DatabaseModule } from './database/database.module';
 import { RedisModule } from './config/redis.module';
+import { RedisService } from './config/redis.service';
+import { RedisThrottlerStorage } from './config/redis-throttler.storage';
 import { JwtModule } from '@nestjs/jwt';
 import { HealthModule } from './modules/health/health.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -28,6 +30,8 @@ import { SupportModule } from './modules/support/support.module';
 import { ReportsModule } from './modules/reports/reports.module';
 import { AdminModule } from './modules/admin/admin.module';
 import { ServiceableAreasModule } from './modules/serviceable-areas/serviceable-areas.module';
+import { AppVersionModule } from './modules/app-version/app-version.module';
+import { IncentivesModule } from './modules/incentives/incentives.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { PermissionsGuard } from './common/guards/permissions.guard';
@@ -79,12 +83,19 @@ import { JobsModule } from './jobs/jobs.module';
     }),
 
     // Rate Limiting
-    ThrottlerModule.forRoot([
-      {
-        ttl: parseInt(process.env.THROTTLE_TTL || '60000', 10),
-        limit: parseInt(process.env.THROTTLE_LIMIT || '100', 10),
-      },
-    ]),
+    // Counters live in Redis so the limit holds across API instances
+    ThrottlerModule.forRootAsync({
+      inject: [RedisService],
+      useFactory: (redis: RedisService) => ({
+        storage: new RedisThrottlerStorage(redis),
+        throttlers: [
+          {
+            ttl: parseInt(process.env.THROTTLE_TTL || '60000', 10),
+            limit: parseInt(process.env.THROTTLE_LIMIT || '100', 10),
+          },
+        ],
+      }),
+    }),
 
     // Event Emitter for domain events
     EventEmitterModule.forRoot({
@@ -119,6 +130,8 @@ import { JobsModule } from './jobs/jobs.module';
     ReportsModule,
     AdminModule,
     ServiceableAreasModule,
+    AppVersionModule,
+    IncentivesModule,
 
     // Background jobs
     JobsModule,

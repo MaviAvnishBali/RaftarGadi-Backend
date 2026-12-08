@@ -10,6 +10,7 @@ describe('LocationGateway', () => {
   let locationsService: any;
   let prisma: any;
   let server: any;
+  let redis: any;
 
   beforeEach(async () => {
     locationsService = {
@@ -29,6 +30,8 @@ describe('LocationGateway', () => {
       },
     };
 
+    redis = { smembers: jest.fn().mockResolvedValue([]), sadd: jest.fn(), expire: jest.fn() };
+
     server = {
       emit: jest.fn(),
       to: jest.fn().mockReturnThis(),
@@ -39,7 +42,7 @@ describe('LocationGateway', () => {
         LocationGateway,
         { provide: LocationsService, useValue: locationsService },
         { provide: JwtService, useValue: {} },
-        { provide: RedisService, useValue: { client: { set: jest.fn(), get: jest.fn(), del: jest.fn() } } },
+        { provide: RedisService, useValue: { client: redis } },
         { provide: PrismaService, useValue: prisma },
       ],
     }).compile();
@@ -119,18 +122,39 @@ describe('LocationGateway', () => {
   });
 
   describe('handleBookingAssigned', () => {
-    it('should broadcast booking:taken to all connected drivers', () => {
-      gateway.handleBookingAssigned({
-        bookingId: 'booking-abc',
-        assignedDriverId: 'driver-xyz',
-        status: 'DRIVER_ARRIVING',
-      });
+    const event = { bookingId: 'booking-abc', assignedDriverId: 'driver-xyz', status: 'DRIVER_ARRIVING' };
 
-      expect(server.emit).toHaveBeenCalledWith('booking:taken', {
-        bookingId: 'booking-abc',
-        assignedDriverId: 'driver-xyz',
-        status: 'DRIVER_ARRIVING',
-      });
+    it('should send booking:taken only to the drivers it was offered to', async () => {
+      redis.smembers.mockResolvedValue(['u1', 'u2']);
+      await gateway.handleBookingAssigned(event);
+      expect(server.to).toHaveBeenCalledWith(['user:u1', 'user:u2']);
+      expect(server.emit).toHaveBeenCalledWith('booking:taken', event);
+    });
+
+    it('should not broadcast to everyone when nobody was offered', async () => {
+      await gateway.handleBookingAssigned(event);
+      expect(server.emit).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('socket delivery', () => {
+    const client = (): any => ({ data: { user: { sub: 'u1', role: 'DRIVER' }, driverId: 'driver-1' } });
+    const ping = { latitude: 28.6, longitude: 77.2, bookingId: 'booking-1' };
+
+    it('leaves the driver untouched when a socket drops', () => {
+      gateway.handleDisconnect(client());
+      expect(locationsService.removeDriverLocation).not.toHaveBeenCalled();
+    });
+
+    it('drops rapid pings and reuses the booking check', async () => {
+      prisma.booking.findUnique.mockResolvedValue({ id: 'booking-1', driverId: 'driver-1', status: 'TRIP_STARTED' });
+      const c = client();
+      await gateway.handleLocationUpdate(c, ping);
+      await gateway.handleLocationUpdate(c, ping); // too soon
+      c.data.lastPingAt = 0;
+      await gateway.handleLocationUpdate(c, ping);
+      expect(locationsService.updateDriverLocation).toHaveBeenCalledTimes(2);
+      expect(prisma.booking.findUnique).toHaveBeenCalledTimes(1);
     });
   });
 

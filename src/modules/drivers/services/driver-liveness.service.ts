@@ -26,12 +26,12 @@ export class DriverLivenessService
       'Starting DriverLivenessService background sweeper (interval: 30s, stale threshold: 90s)',
     );
     this.intervalTimer = setInterval(() => {
-      this.sweepInactiveDrivers().catch((err) => {
-        this.logger.error(
-          `Error during driver liveness sweep: ${err.message}`,
-          err.stack,
-        );
-      });
+      this.redisService
+        .acquireLock('sweep:driver-liveness', 29) // one process per window
+        .then((won) => (won ? this.sweepInactiveDrivers() : undefined))
+        .catch((err) => {
+          this.logger.error(`Error during driver liveness sweep: ${err.message}`, err.stack);
+        });
     }, this.SWEEP_INTERVAL_MS);
   }
 
@@ -108,7 +108,6 @@ export class DriverLivenessService
           // Clean Redis
           await client.zrem('drivers:online', driver.id);
           await client.del(`driver:location:${driver.id}`);
-          await client.del(`ws:client:${driver.userId}`);
         }
       }
     } catch (err) {

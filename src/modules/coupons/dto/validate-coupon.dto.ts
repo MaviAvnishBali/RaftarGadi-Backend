@@ -1,13 +1,18 @@
-import { IsString, IsNumber, Min } from 'class-validator';
-import { ApiProperty } from '@nestjs/swagger';
+import { IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class ValidateCouponDto {
-  @ApiProperty({ example: 'SUMMER20' })
+  @ApiProperty()
   @IsString()
   code!: string;
 
-  @ApiProperty({ example: 100 })
+  @ApiProperty()
   @IsNumber()
   @Min(0)
   bookingAmount!: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  vehicleTypeId?: string;
 }

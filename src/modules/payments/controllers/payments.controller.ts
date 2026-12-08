@@ -14,7 +14,7 @@ import { PaymentsService } from '../services/payments.service';
 import { InitiatePaymentDto } from '../dto/initiate-payment.dto';
 import { WebhookPayloadDto } from '../dto/webhook-payload.dto';
 import { PaymentQueryDto } from '../dto/payment-query.dto';
-import { Public, Roles } from '../../../common/decorators';
+import { Public, Roles, CurrentUser, JwtPayload } from '../../../common/decorators';
 import { Role } from '../../../common/enums';
 
 @ApiTags('Payments')
@@ -29,9 +29,11 @@ export class PaymentsController {
   @ApiOperation({ summary: 'Initiate payment' })
   @ApiHeader({ name: 'idempotency-key', required: false })
   async initiatePayment(
+    @CurrentUser() user: JwtPayload,
     @Body() dto: InitiatePaymentDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    await this.paymentsService.assertBookingAccess(dto.bookingId, user);
     return this.paymentsService.initiatePayment(dto.bookingId, dto.method, idempotencyKey);
   }
 
@@ -46,7 +48,11 @@ export class PaymentsController {
 
   @Get('booking/:bookingId')
   @ApiOperation({ summary: 'Get payments for a booking' })
-  async getPaymentByBooking(@Param('bookingId') bookingId: string) {
+  async getPaymentByBooking(
+    @CurrentUser() user: JwtPayload,
+    @Param('bookingId') bookingId: string,
+  ) {
+    await this.paymentsService.assertBookingAccess(bookingId, user);
     return this.paymentsService.getPaymentByBooking(bookingId);
   }
 

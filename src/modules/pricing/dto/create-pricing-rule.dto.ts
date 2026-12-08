@@ -47,12 +47,30 @@ export class CreatePricingRuleDto {
   @IsOptional()
   surgeMultiplier?: number;
 
+  @ApiPropertyOptional()
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  freeLoadingMinutes?: number;
+
+  @ApiPropertyOptional()
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  freeUnloadingMinutes?: number;
+
+  @ApiPropertyOptional()
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  waitingChargePerMin?: number;
+
   @ApiProperty()
   @IsDateString()
-  effectiveFrom!: Date;
+  effectiveFrom!: string;
 
   @ApiPropertyOptional()
   @IsDateString()
   @IsOptional()
-  effectiveTo?: Date;
+  effectiveTo?: string;
 }

@@ -24,6 +24,19 @@ export class PaymentsService {
     return `PAY-${Math.floor(100000 + Math.random() * 900000)}`;
   }
 
+  /** Only the booking's customer, its driver, or staff may see or start its payments. */
+  async assertBookingAccess(bookingId: string, user: { sub: string; role: string }) {
+    if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') return;
+    const booking = await this.prisma.booking.findFirst({
+      where: {
+        id: bookingId,
+        OR: [{ customer: { userId: user.sub } }, { driver: { userId: user.sub } }],
+      },
+      select: { id: true },
+    });
+    if (!booking) throw AppException.forbidden();
+  }
+
   async initiatePayment(bookingId: string, method: PaymentMethod, idempotencyKey?: string) {
     const reference = this.generateReference();
 

@@ -5,6 +5,7 @@ import { BookingStateMachineService } from '../services/booking-state-machine.se
 import { PrismaService } from '../../../database/prisma.service';
 import { RedisService } from '../../../config/redis.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { PricingService } from '../../pricing/services/pricing.service';
 import { AppException } from '../../../common/exceptions/app.exception';
 
 describe('Driver Dispatch & First-to-Accept Logic', () => {
@@ -38,6 +39,7 @@ describe('Driver Dispatch & First-to-Accept Logic', () => {
       providers: [
         BookingsService,
         { provide: BookingsRepository, useValue: {} },
+        { provide: PricingService, useValue: {} },
         { provide: BookingStateMachineService, useValue: {} },
         { provide: PrismaService, useValue: prisma },
         { provide: RedisService, useValue: { client: { set: jest.fn() } } },
@@ -53,6 +55,7 @@ describe('Driver Dispatch & First-to-Accept Logic', () => {
       id: 'driver-1',
       userId: 'user-driver-1',
       status: 'ONLINE',
+      kycStatus: 'APPROVED',
       isAvailable: true,
       vehicle: { id: 'vehicle-1', vehicleTypeId: 'vt-1' },
     });
@@ -93,6 +96,7 @@ describe('Driver Dispatch & First-to-Accept Logic', () => {
       id: 'driver-2',
       userId: 'user-driver-2',
       status: 'ONLINE',
+      kycStatus: 'APPROVED',
       isAvailable: true,
       vehicle: { id: 'vehicle-2', vehicleTypeId: 'vt-1' },
     });
@@ -123,6 +127,7 @@ describe('Driver Dispatch & First-to-Accept Logic', () => {
       id: 'driver-busy',
       userId: 'user-driver-busy',
       status: 'ONLINE',
+      kycStatus: 'APPROVED',
       isAvailable: true,
       vehicle: { id: 'vehicle-busy' },
     });

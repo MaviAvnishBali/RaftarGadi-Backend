@@ -98,7 +98,7 @@ export class CreateBookingDto {
   @ApiPropertyOptional({ description: 'Scheduled date and time' })
   @IsOptional()
   @IsDateString()
-  scheduledAt?: Date;
+  scheduledAt?: string;
 
   @ApiPropertyOptional({ description: 'Pickup object metadata' })
   @IsOptional()

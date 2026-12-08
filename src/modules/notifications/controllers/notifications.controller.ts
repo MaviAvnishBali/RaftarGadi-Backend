@@ -39,6 +39,15 @@ export class NotificationsController {
     return { success: true };
   }
 
+  @Post('fcm-token')
+  @ApiOperation({ summary: 'Register or update device FCM push token' })
+  async registerFcmToken(@CurrentUser() user: any, @Body('token') token: string) {
+    if (typeof token === 'string' && token.trim().length > 0) {
+      await this.notificationsService.registerFcmToken(user.sub, token.trim());
+    }
+    return { success: true };
+  }
+
   @Post('send')
   @Roles(Role.ADMIN, Role.SUPER_ADMIN)
   @ApiOperation({ summary: 'Send a notification manually' })

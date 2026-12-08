@@ -1,14 +1,10 @@
 import { DocumentType } from '@prisma/client';
-import { IsString, IsNotEmpty, IsEnum } from 'class-validator';
+import { IsEnum } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
+/** Multipart form: this field plus the photo in `file`. */
 export class UploadDocumentDto {
   @ApiProperty({ enum: DocumentType })
   @IsEnum(DocumentType)
   documentType!: DocumentType;
-
-  @ApiProperty()
-  @IsString()
-  @IsNotEmpty()
-  documentUrl!: string;
 }

@@ -4,6 +4,7 @@ import { VehiclesService } from '../services/vehicles.service';
 import { CreateVehicleTypeDto } from '../dto/create-vehicle-type.dto';
 import { RegisterVehicleDto } from '../dto/register-vehicle.dto';
 import { UpdateVehicleDto } from '../dto/update-vehicle.dto';
+import { UpdateVehicleTypeDto } from '../dto/update-vehicle-type.dto';
 import { Public, Roles, CurrentUser, Permissions } from '../../../common/decorators';
 import { Role, Permission } from '../../../common/enums';
 
@@ -32,6 +33,14 @@ export class VehiclesController {
     return this.vehiclesService.getVehicleTypes();
   }
 
+  @Get('types/all')
+  @Permissions(Permission.PRICING_MANAGE)
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'List every vehicle type with its current price (admin)' })
+  getAllVehicleTypes() {
+    return this.vehiclesService.getAllVehicleTypes();
+  }
+
   @Post('types')
   @Permissions(Permission.PRICING_MANAGE)
   @Roles(Role.ADMIN)
@@ -44,7 +53,7 @@ export class VehiclesController {
   @Permissions(Permission.PRICING_MANAGE)
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Update vehicle type dimensions and specs' })
-  updateVehicleType(@Param('id') id: string, @Body() dto: Partial<CreateVehicleTypeDto>) {
+  updateVehicleType(@Param('id') id: string, @Body() dto: UpdateVehicleTypeDto) {
     return this.vehiclesService.updateVehicleType(id, dto);
   }
 
@@ -65,7 +74,11 @@ export class VehiclesController {
   @Patch(':id')
   @Roles(Role.DRIVER)
   @ApiOperation({ summary: 'Update vehicle' })
-  updateVehicle(@Param('id') id: string, @Body() dto: UpdateVehicleDto) {
-    return this.vehiclesService.updateVehicle(id, dto);
+  updateVehicle(
+    @CurrentUser('sub') userId: string,
+    @Param('id') id: string,
+    @Body() dto: UpdateVehicleDto,
+  ) {
+    return this.vehiclesService.updateVehicle(userId, id, dto);
   }
 }

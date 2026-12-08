@@ -3,11 +3,12 @@ import { Injectable, Logger } from '@nestjs/common';
 import { DriversRepository } from '../repositories/drivers.repository';
 import { RegisterDriverDto } from '../dto/register-driver.dto';
 import { UpdateDriverDto } from '../dto/update-driver.dto';
-import { UploadDocumentDto } from '../dto/upload-document.dto';
+import { REQUIRED_DOCUMENTS } from './driver-documents.service';
 import { DriverQueryDto } from '../dto/driver-query.dto';
 import { AppException } from '../../../common/exceptions/app.exception';
 import { KycVerificationService } from './kyc-verification.service';
 import { SubmitKycDto } from '../dto/submit-kyc.dto';
+import { UlipService } from './ulip.service';
 import { RedisService } from '../../../config/redis.service';
 
 @Injectable()
@@ -18,6 +19,7 @@ export class DriversService {
     private readonly driversRepo: DriversRepository,
     private readonly kycVerificationService: KycVerificationService,
     private readonly redisService: RedisService,
+    private readonly ulip: UlipService,
   ) {}
 
   async getProfile(userId: string) {
@@ -41,7 +43,6 @@ export class DriversService {
       today: {
         earnings: dash.todayEarnings,
         tripsCount: dash.todayTrips,
-        onlineMinutes: driver.isAvailable ? 45 : 0,
       },
       wallet: driver.wallet || { balance: 0, totalEarned: 0 },
       activeBooking: dash.activeBooking,
@@ -49,7 +50,11 @@ export class DriversService {
   }
 
   async updateProfile(userId: string, dto: UpdateDriverDto) {
-    return this.driversRepo.updateByUserId(userId, dto);
+    // A changed licence has to be reviewed again.
+    return this.driversRepo.updateByUserId(userId, {
+      ...dto,
+      ...(dto.licenseNumber ? { kycStatus: 'SUBMITTED', isLicenseVerified: false } : {}),
+    });
   }
 
   async registerDriver(userId: string, dto: RegisterDriverDto) {
@@ -63,6 +68,12 @@ export class DriversService {
       (await this.driversRepo.findByUserId(userIdOrDriverId)) ||
       (await this.driversRepo.findById(userIdOrDriverId));
     if (!driver) throw new AppException('ERROR', 'Driver profile not found', 404);
+    if (driver.status === DriverStatus.SUSPENDED) {
+      throw new AppException('FORBIDDEN', 'Your account is suspended. Please contact support.', 403);
+    }
+    if (driver.kycStatus !== 'APPROVED') {
+      throw new AppException('FORBIDDEN', 'You can go online after your documents are approved.', 403);
+    }
     await this.driversRepo.update(driver.id, { status: DriverStatus.ONLINE, isAvailable: true });
     try {
       let lat: number | null = null;
@@ -119,7 +130,9 @@ export class DriversService {
       (await this.driversRepo.findByUserId(userIdOrDriverId)) ||
       (await this.driversRepo.findById(userIdOrDriverId));
     if (!driver) throw new AppException('ERROR', 'Driver profile not found', 404);
-    await this.driversRepo.update(driver.id, { status: DriverStatus.OFFLINE, isAvailable: false });
+    if (driver.status !== DriverStatus.SUSPENDED) {
+      await this.driversRepo.update(driver.id, { status: DriverStatus.OFFLINE, isAvailable: false });
+    }
     try {
       await this.redisService.client.zrem('drivers:online', driver.id);
       // Retain last known coordinates in driver:location:${driver.id} with 24hr TTL
@@ -134,19 +147,37 @@ export class DriversService {
     return this.driversRepo.update(driverId, { status });
   }
 
-  async uploadDocument(driverId: string, dto: UploadDocumentDto) {
-    return this.driversRepo.createDocument(driverId, dto);
-  }
-
   async approveDriver(driverId: string) {
-    return this.driversRepo.update(driverId, { kycStatus: 'APPROVED' }); // assuming APPROVED in KycStatus
+    // Approving also lifts a suspension (the admin app's "Re-activate").
+    const driver = await this.driversRepo.findById(driverId);
+    if (!driver) throw new AppException('ERROR', 'Driver profile not found', 404);
+
+    // Lifting a suspension does not need the review again; a first approval does.
+    const reactivating =
+      driver.status === DriverStatus.SUSPENDED && driver.kycStatus === 'APPROVED';
+    const missing = REQUIRED_DOCUMENTS.filter(
+      (type) =>
+        !driver.documents?.some((d) => d.documentType === type && d.status === 'APPROVED'),
+    );
+    if (!reactivating && missing.length) {
+      throw new AppException(
+        'BAD_REQUEST',
+        `Approve these documents first: ${missing.join(', ')}`,
+        400,
+      );
+    }
+    return this.driversRepo.update(driverId, {
+      kycStatus: 'APPROVED',
+      kycVerifiedAt: new Date(),
+      ...(driver.status === DriverStatus.SUSPENDED ? { status: DriverStatus.OFFLINE } : {}),
+    });
   }
 
   async suspendDriver(driverId: string, reason: string) {
-    return this.driversRepo.update(driverId, {
-      status: DriverStatus.SUSPENDED,
-      suspendReason: reason,
-    });
+    // ponytail: the schema has no column for the reason; it is only logged.
+    this.logger.warn(`Driver ${driverId} suspended: ${reason}`);
+    await this.redisService.client.zrem('drivers:online', driverId);
+    return this.driversRepo.update(driverId, { status: DriverStatus.SUSPENDED, isAvailable: false });
   }
 
   async findAll(query: DriverQueryDto) {
@@ -165,24 +196,36 @@ export class DriversService {
     await this.driversRepo.update(driverId, { rating: newRating });
   }
 
-  async verifyAndSaveLicense(userId: string, licenseNumber: string) {
+  async verifyAndSaveLicense(userId: string, licenseNumber: string, dob?: string) {
     const driver = await this.getProfile(userId);
-    
-    // Call 3rd-party validation mock
-    const result = await this.kycVerificationService.verifyDrivingLicense(licenseNumber);
-    
-    if (result.isValid) {
-      await this.driversRepo.update(driver.id, {
-        licenseNumber,
-        kycStatus: 'SUBMITTED', // Or whatever transition makes sense
-      });
-      
-      return {
-        success: true,
-        message: 'Driving license verified successfully',
-        details: result,
-      };
+    const birthDate = dob ?? driver.dob?.toISOString().slice(0, 10);
+    if (!birthDate) {
+      throw new AppException('BAD_REQUEST', 'Date of birth is required to verify a licence', 400);
     }
+    const { status } = await this.ulip.verifyLicense(licenseNumber, birthDate);
+    const sameLicense = driver.licenseNumber === licenseNumber;
+    await this.driversRepo.update(driver.id, {
+      licenseNumber,
+      dob: new Date(birthDate),
+      isLicenseVerified: status === 'VERIFIED',
+      ...(sameLicense ? {} : { kycStatus: 'SUBMITTED' }),
+    });
+    return { success: status === 'VERIFIED', verification: status };
+  }
+
+  /** Live government records for the admin who is reviewing a driver. */
+  async getGovernmentVerification(driverId: string) {
+    const driver = await this.driversRepo.findById(driverId);
+    if (!driver) throw new AppException('ERROR', 'Driver profile not found', 404);
+    const dob = driver.dob?.toISOString().slice(0, 10);
+    const [license, vehicle] = await Promise.all([
+      driver.licenseNumber && dob ? this.ulip.verifyLicense(driver.licenseNumber, dob) : null,
+      driver.vehicle ? this.ulip.verifyVehicle(driver.vehicle.registrationNumber) : null,
+    ]);
+    if (license?.status === 'VERIFIED') {
+      await this.driversRepo.update(driver.id, { isLicenseVerified: true });
+    }
+    return { configured: this.ulip.isConfigured, license, vehicle };
   }
 
   async submitKycDetails(userId: string, dto: SubmitKycDto) {
@@ -192,6 +235,7 @@ export class DriversService {
       : (await this.driversRepo.create(userId, { licenseNumber: dto.licenseNumber })).id;
 
     const processed = await this.kycVerificationService.processKycSubmission(dto);
+    const { status: verification } = await this.ulip.verifyLicense(processed.licenseNumber, dto.dob);
 
     const updatedDriver = await this.driversRepo.update(driverId, {
       licenseNumber: processed.licenseNumber,
@@ -202,12 +246,13 @@ export class DriversService {
       aadhaarName: processed.aadhaarName,
       kycStatus: 'SUBMITTED',
       kycSubmittedAt: processed.kycSubmittedAt,
-      kycProviderReference: processed.kycProviderReference,
+      isLicenseVerified: verification === 'VERIFIED',
     });
 
     return {
       success: true,
       message: 'Driver identification and KYC details saved successfully',
+      licenseVerification: verification,
       driver: {
         id: updatedDriver.id,
         licenseNumber: updatedDriver.licenseNumber,
@@ -216,5 +261,36 @@ export class DriversService {
         kycStatus: updatedDriver.kycStatus,
       },
     };
+  }
+
+  async updateHomeLocation(
+    userId: string,
+    body: { homeAddress: string; homeLat: number; homeLng: number },
+  ) {
+    const driver = await this.driversRepo.findByUserId(userId);
+    if (!driver) throw new AppException('ERROR', 'Driver profile not found', 404);
+    if (!body.homeAddress?.trim() || body.homeLat == null || body.homeLng == null) {
+      throw new AppException('BAD_REQUEST', 'Home address and coordinates are required', 400);
+    }
+    return this.driversRepo.update(driver.id, {
+      homeAddress: body.homeAddress.trim(),
+      homeLat: Number(body.homeLat),
+      homeLng: Number(body.homeLng),
+    });
+  }
+
+  async setGoHomeMode(userId: string, enabled: boolean) {
+    const driver = await this.driversRepo.findByUserId(userId);
+    if (!driver) throw new AppException('ERROR', 'Driver profile not found', 404);
+    if (enabled && (driver.homeLat == null || driver.homeLng == null)) {
+      throw new AppException(
+        'BAD_REQUEST',
+        'Please set your Home Location in Profile before enabling Go Home mode',
+        400,
+      );
+    }
+    return this.driversRepo.update(driver.id, {
+      goHomeModeEnabled: enabled,
+    });
   }
 }

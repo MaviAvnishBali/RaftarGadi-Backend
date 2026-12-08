@@ -58,8 +58,8 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
 
       client.data.user = payload;
 
-      const redisClient = this.redisService.client;
-      await redisClient.set(`ws:client:${payload.sub}`, client.id);
+      // One room per user: survives reconnects, covers several devices, works across instances.
+      await client.join(`user:${payload.sub}`);
 
       // Cache driver ID if user is DRIVER
       if (payload.role === 'DRIVER') {
@@ -78,37 +78,11 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
     }
   }
 
-  async handleDisconnect(client: Socket) {
+  // A dropped socket is normal on mobile networks, so it changes no driver state.
+  // DriverLivenessService takes a driver offline after 90s without a location.
+  handleDisconnect(client: Socket) {
     if (client.data.user) {
-      const userId = client.data.user.sub;
-      const role = client.data.user.role;
-
-      const redisClient = this.redisService.client;
-      await redisClient.del(`ws:client:${userId}`);
-
-      if (role === 'DRIVER') {
-        const driverId = client.data.driverId || userId;
-        await this.locationsService.removeDriverLocation(driverId);
-        try {
-          const activeBooking = await this.prisma.booking.findFirst({
-            where: {
-              driverId,
-              status: { in: ['DRIVER_ASSIGNED', 'DRIVER_ARRIVING', 'DRIVER_ARRIVED', 'TRIP_STARTED'] },
-            },
-          });
-          if (!activeBooking) {
-            await this.prisma.driver.updateMany({
-              where: { id: driverId },
-              data: { status: 'OFFLINE', isAvailable: false },
-            });
-            this.logger.log(`Driver ${driverId} set to OFFLINE on WebSocket disconnect`);
-          }
-        } catch (dbErr) {
-          this.logger.error(`Error updating driver status on disconnect: ${dbErr}`);
-        }
-      }
-
-      this.logger.log(`Client disconnected: ${client.id} (User: ${userId})`);
+      this.logger.log(`Client disconnected: ${client.id} (User: ${client.data.user.sub})`);
     }
   }
 
@@ -127,6 +101,11 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
       this.logger.warn(`Driver ${userId} sent invalid coordinates: (${lat}, ${lng})`);
       return;
     }
+
+    // Drop pings arriving faster than one every 2s
+    const now = Date.now();
+    if (now - (client.data.lastPingAt ?? 0) < 2000) return;
+    client.data.lastPingAt = now;
 
     // 2. Resolve Driver profile
     let driverId = client.data.driverId;
@@ -156,25 +135,7 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
 
     // 4. If bookingId is provided, authorize and stream to customer room
     if (payload.bookingId) {
-      const booking = await this.prisma.booking.findUnique({
-        where: { id: payload.bookingId },
-        select: {
-          id: true,
-          status: true,
-          driverId: true,
-        },
-      });
-
-      if (!booking || booking.driverId !== driverId) {
-        this.logger.warn(`Driver ${driverId} not authorized for booking ${payload.bookingId}`);
-        return;
-      }
-
-      // Only stream/persist if booking is active
-      const activeStatuses = ['DRIVER_ASSIGNED', 'DRIVER_ARRIVING', 'DRIVER_ARRIVED', 'TRIP_STARTED'];
-      if (!activeStatuses.includes(booking.status)) {
-        return;
-      }
+      if (!(await this.canStream(client, driverId, payload.bookingId))) return;
 
       // Persist location to PostgreSQL booking_locations
       await this.locationsService.saveBookingLocation(
@@ -197,6 +158,26 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
         recordedAt: new Date().toISOString(),
       });
     }
+  }
+
+  /** Is this the driver's active booking? A yes is cached on the socket for 15s. */
+  private async canStream(client: Socket, driverId: string, bookingId: string): Promise<boolean> {
+    const cached = client.data.streaming;
+    if (cached?.bookingId === bookingId && cached.until > Date.now()) return true;
+
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: { id: true, status: true, driverId: true },
+    });
+    if (!booking || booking.driverId !== driverId) {
+      this.logger.warn(`Driver ${driverId} not authorized for booking ${bookingId}`);
+      return false;
+    }
+    const activeStatuses = ['DRIVER_ASSIGNED', 'DRIVER_ARRIVING', 'DRIVER_ARRIVED', 'TRIP_STARTED'];
+    if (!activeStatuses.includes(booking.status)) return false;
+
+    client.data.streaming = { bookingId, until: Date.now() + 15_000 };
+    return true;
   }
 
   @SubscribeMessage('driver:online')
@@ -226,7 +207,7 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
     const role = client.data.user.role;
 
     // Admins can monitor any room
-    if (role === 'ADMIN') {
+    if (role === 'ADMIN' || role === 'SUPER_ADMIN') {
       client.join(`booking:${payload.bookingId}`);
       this.logger.log(`Admin ${userId} joined booking room ${payload.bookingId}`);
       return;
@@ -259,12 +240,16 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
     }
   }
 
-  async sendToUser(userId: string, event: string, data: unknown): Promise<void> {
-    const redisClient = this.redisService.client;
-    const socketId = await redisClient.get(`ws:client:${userId}`);
-    if (socketId) {
-      this.server.to(socketId).emit(event, data);
-    }
+  sendToUser(userId: string, event: string, data: unknown): void {
+    this.server.to(`user:${userId}`).emit(event, data);
+  }
+
+  /** Remember who was offered a booking, so only they are told when it is taken. */
+  private async rememberOffered(bookingId: string, userIds: string[]): Promise<void> {
+    if (!userIds.length) return;
+    const key = `booking:${bookingId}:offered`;
+    await this.redisService.client.sadd(key, ...userIds);
+    await this.redisService.client.expire(key, 600);
   }
 
   sendToBookingRoom(bookingId: string, event: string, data: unknown): void {
@@ -302,6 +287,7 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
       packageType: payload.packageType || 'Commercial Goods',
       packageWeightKg: payload.packageWeightKg,
       estimatedFare: payload.estimatedFare || payload.finalFare || 0,
+      tollAmount: payload.tollAmount || 0,
       estimatedDistanceKm: payload.estimatedDistanceKm || 0,
       estimatedDurationMin: payload.estimatedDurationMin || 0,
       expiresAt: new Date(Date.now() + 45 * 1000).toISOString(),
@@ -345,12 +331,38 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
         select: {
           id: true,
           userId: true,
+          goHomeModeEnabled: true,
+          homeLat: true,
+          homeLng: true,
         },
       });
 
       const candidateMap = new Map(candidates.map((c) => [c.driverId, c.distanceKm]));
 
       for (const d of availableDrivers) {
+        if (
+          d.goHomeModeEnabled &&
+          d.homeLat != null &&
+          d.homeLng != null &&
+          requestPayload?.pickup?.latitude != null &&
+          requestPayload?.drop?.latitude != null
+        ) {
+          const pickupToHome = this.haversineKm(
+            Number(requestPayload.pickup.latitude),
+            Number(requestPayload.pickup.longitude),
+            d.homeLat,
+            d.homeLng,
+          );
+          const dropToHome = this.haversineKm(
+            Number(requestPayload.drop.latitude),
+            Number(requestPayload.drop.longitude),
+            d.homeLat,
+            d.homeLng,
+          );
+          if (dropToHome > pickupToHome && dropToHome > 5) {
+            continue;
+          }
+        }
         if (!notifiedDriverUserIds.has(d.userId)) {
           eligibleDrivers.push({
             driverId: d.id,
@@ -368,15 +380,12 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
     }
 
     if (eligibleDrivers.length > 0) {
-      const redisClient = this.redisService.client;
+      await this.rememberOffered(bookingId, eligibleDrivers.map((d) => d.userId));
       for (const driver of eligibleDrivers) {
-        const socketId = await redisClient.get(`ws:client:${driver.userId}`);
-        if (socketId) {
-          this.server.to(socketId).emit('booking:request', {
-            ...requestPayload,
-            distanceToPickupKm: Number(driver.distanceKm.toFixed(1)),
-          });
-        }
+        this.sendToUser(driver.userId, 'booking:request', {
+          ...requestPayload,
+          distanceToPickupKm: Number(driver.distanceKm.toFixed(1)),
+        });
       }
     } else {
       // Fallback: If no drivers in 25km radius, check if any online available drivers exist
@@ -385,6 +394,7 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
         where: {
           status: 'ONLINE',
           isAvailable: true,
+          ...(vehicleTypeId ? { vehicle: { vehicleTypeId } } : {}),
           bookings: {
             none: {
               status: { in: ['DRIVER_ASSIGNED', 'DRIVER_ARRIVING', 'DRIVER_ARRIVED', 'TRIP_STARTED'] },
@@ -395,23 +405,23 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
         take: 20,
       });
 
-      const redisClient = this.redisService.client;
+      await this.rememberOffered(bookingId, fallbackDrivers.map((d) => d.userId));
       for (const fd of fallbackDrivers) {
-        const socketId = await redisClient.get(`ws:client:${fd.userId}`);
-        if (socketId) {
-          this.server.to(socketId).emit('booking:request', {
-            ...requestPayload,
-            isExpandedArea: true,
-          });
-        }
+        this.sendToUser(fd.userId, 'booking:request', { ...requestPayload, isExpandedArea: true });
       }
     }
   }
 
   @OnEvent('booking.assigned')
-  handleBookingAssigned(payload: { bookingId: string; assignedDriverId: string; status: string }): void {
-    this.logger.log(`Broadcasting booking:taken for booking ${payload.bookingId}`);
-    this.server.emit('booking:taken', {
+  async handleBookingAssigned(payload: {
+    bookingId: string;
+    assignedDriverId: string;
+    status: string;
+  }): Promise<void> {
+    const offered = await this.redisService.client.smembers(`booking:${payload.bookingId}:offered`);
+    if (!offered.length) return; // to([]) would address every socket
+    this.logger.log(`Sending booking:taken for ${payload.bookingId} to ${offered.length} drivers`);
+    this.server.to(offered.map((id) => `user:${id}`)).emit('booking:taken', {
       bookingId: payload.bookingId,
       assignedDriverId: payload.assignedDriverId,
       status: payload.status,
@@ -471,5 +481,16 @@ export class LocationGateway implements OnGatewayInit, OnGatewayConnection, OnGa
   handleSupportMessage(payload: { ticketId: string; message: any }): void {
     this.logger.log(`Broadcasting support:message to room support:ticket:${payload.ticketId}`);
     this.server.to(`support:ticket:${payload.ticketId}`).emit('support:message', payload.message);
+  }
+
+  private haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const R = 6371;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   }
 }

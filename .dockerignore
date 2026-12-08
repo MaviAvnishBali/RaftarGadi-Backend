@@ -8,3 +8,6 @@ docker-compose*.yml
 coverage
 .idea
 .vscode
+
+# Driver identity documents
+uploads/

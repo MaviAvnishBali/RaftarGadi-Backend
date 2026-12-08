@@ -1,5 +1,10 @@
 import { Controller, Get } from '@nestjs/common';
-import { HealthCheck, HealthCheckService } from '@nestjs/terminus';
+import {
+  HealthCheck,
+  HealthCheckError,
+  HealthCheckService,
+  HealthIndicatorResult,
+} from '@nestjs/terminus';
 import { ApiTags } from '@nestjs/swagger';
 import { Public } from '../../common/decorators';
 import { PrismaService } from '../../database/prisma.service';
@@ -34,17 +39,19 @@ export class HealthController {
     return this.health.check([() => this.checkDatabase(), () => this.checkRedis()]);
   }
 
-  private async checkDatabase(): Promise<import('@nestjs/terminus').HealthIndicatorResult> {
-    try {
-      await this.prismaService.$queryRaw`SELECT 1`;
-      return { database: { status: 'up' } };
-    } catch {
-      return { database: { status: 'down' } };
-    }
+  private async checkDatabase(): Promise<HealthIndicatorResult> {
+    const up = await this.prismaService.$queryRaw`SELECT 1`.then(() => true, () => false);
+    return this.report('database', up);
   }
 
-  private async checkRedis(): Promise<import('@nestjs/terminus').HealthIndicatorResult> {
-    const isHealthy = await this.redisService.ping();
-    return { redis: { status: isHealthy ? 'up' : 'down' } };
+  private async checkRedis(): Promise<HealthIndicatorResult> {
+    return this.report('redis', await this.redisService.ping());
+  }
+
+  /** Terminus answers 503 only when an indicator throws. */
+  private report(name: string, up: boolean): HealthIndicatorResult {
+    const result: HealthIndicatorResult = { [name]: { status: up ? 'up' : 'down' } };
+    if (!up) throw new HealthCheckError(`${name} is down`, result);
+    return result;
   }
 }

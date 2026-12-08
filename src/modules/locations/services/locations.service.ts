@@ -128,37 +128,28 @@ export class LocationsService {
     const staleThresholdMs = 90 * 1000; // 90 seconds
     const nearby: NearbyDriver[] = [];
 
-    for (const item of rawResults) {
-      const driverId = Array.isArray(item) ? item[0] : item;
-      const dist = Array.isArray(item) && item[1] ? Number(item[1]) : 0;
+    const found = rawResults
+      .map((item) => ({
+        driverId: String((Array.isArray(item) ? item[0] : item) ?? ''),
+        distanceKm: Array.isArray(item) && item[1] ? Number(item[1]) : 0,
+      }))
+      .filter((f) => f.driverId);
+    if (found.length === 0) return nearby;
 
-      if (!driverId) continue;
-
-      // Check staleness from driver:location cache
-      const locData = await client.get(`driver:location:${driverId}`);
-      if (!locData) {
-        // No location cache exists: remove from online geo set and exclude
-        await client.zrem('drivers:online', driverId);
-        continue;
-      }
-
+    // One round trip for all candidates
+    const cached = await client.mget(found.map((f) => `driver:location:${f.driverId}`));
+    const stale: string[] = [];
+    found.forEach((f, i) => {
+      let timestamp = 0;
       try {
-        const parsed = JSON.parse(locData);
-        if (!parsed.timestamp || now - parsed.timestamp > staleThresholdMs) {
-          // Location is older than 90s: driver is inactive/uninstalled/offline
-          await client.zrem('drivers:online', driverId);
-          await client.del(`driver:location:${driverId}`);
-          continue;
-        }
-      } catch (_) {
-        await client.zrem('drivers:online', driverId);
-        continue;
-      }
-
-      nearby.push({
-        driverId: String(driverId),
-        distanceKm: dist,
-      });
+        timestamp = JSON.parse(cached[i] ?? '{}').timestamp ?? 0;
+      } catch (_) {}
+      if (now - timestamp > staleThresholdMs) stale.push(f.driverId);
+      else nearby.push(f);
+    });
+    if (stale.length) {
+      await client.zrem('drivers:online', ...stale);
+      await client.del(...stale.map((id) => `driver:location:${id}`));
     }
 
     return nearby;
@@ -174,31 +165,13 @@ export class LocationsService {
     const client = this.redisService.client;
     const now = Date.now();
 
-    // 1. Instantly buffer in Redis for zero-latency tracking
+    // 1. Latest position, kept in Redis
     try {
       await client.set(
         `booking:${bookingId}:live_location`,
         JSON.stringify({ lat, lng, heading: heading ?? 0, speed: speed ?? 0, timestamp: now }),
         'EX',
         86400,
-      );
-
-      // Append to telemetry stream
-      await client.xadd(
-        'stream:telemetry',
-        '*',
-        'bookingId',
-        bookingId,
-        'lat',
-        lat.toString(),
-        'lng',
-        lng.toString(),
-        'heading',
-        (heading ?? 0).toString(),
-        'speed',
-        (speed ?? 0).toString(),
-        'recordedAt',
-        now.toString(),
       );
     } catch (_) {
       // Non-blocking Redis fallback
@@ -207,13 +180,8 @@ export class LocationsService {
     // 2. Downsampled persistence to PostgreSQL (max 1 write per 15s to prevent pool exhaustion)
     let shouldSaveToPg = true;
     try {
-      const throttleKey = `booking:${bookingId}:last_pg_save`;
-      const throttled = await client.get(throttleKey);
-      if (throttled) {
-        shouldSaveToPg = false;
-      } else {
-        await client.set(throttleKey, '1', 'EX', 15);
-      }
+      shouldSaveToPg =
+        (await client.set(`booking:${bookingId}:last_pg_save`, '1', 'EX', 15, 'NX')) === 'OK';
     } catch (_) {}
 
     if (shouldSaveToPg) {
@@ -306,7 +274,10 @@ export class LocationsService {
       packageType: booking.packageType,
       packageWeightKg: booking.packageWeightKg,
       estimatedFare: booking.estimatedFare,
+      tollAmount: booking.tollAmount,
+      hasProof: !!booking.proofPhoto,
       finalFare: booking.finalFare,
+      discountAmount: booking.discountAmount,
       driver: booking.driver
         ? {
             id: booking.driver.id,

@@ -35,10 +35,8 @@ export class PricingService {
     const surgeAmount = this.round(subtotal * surgeMultiplier - subtotal);
     subtotal = this.round(subtotal + surgeAmount);
 
-    let discountAmount = 0;
-    if (couponCode) {
-      discountAmount = this.round(subtotal * 0.1); // Mock 10% discount
-    }
+    // Promo codes are applied to the booking (CouponsService), not to the fare itself.
+    const discountAmount = 0;
 
     const platformFee = this.round(
       (subtotal - discountAmount) * (Number(rule.platformFeePercent) / 100),

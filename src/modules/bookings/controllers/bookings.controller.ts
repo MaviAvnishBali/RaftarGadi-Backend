@@ -1,5 +1,5 @@
-import { Controller, Post, Get, Body, Param, Query, Headers, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { Controller, Post, Get, Body, Param, Query, Headers, UseGuards, ParseUUIDPipe, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagger';
 import { BookingsService } from '../services/bookings.service';
 import { CreateBookingDto } from '../dto/create-booking.dto';
 import { BookingQueryDto } from '../dto/booking-query.dto';
@@ -8,12 +8,28 @@ import { CancelBookingDto } from '../dto/cancel-booking.dto';
 import { CompleteTripDto, StartTripDto } from '../dto/complete-trip.dto';
 import { Role, Permission } from '../../../common/enums';
 import { Roles, Permissions, CurrentUser, JwtPayload } from '../../../common/decorators';
+import { QuoteBookingDto } from '../dto/quote-booking.dto';
+import { Throttle } from '@nestjs/throttler';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
+import { DeliveryProofService } from '../services/delivery-proof.service';
+import { MAX_PHOTO_BYTES } from '../../../common/private-photos';
 
 @ApiTags('Bookings')
 @ApiBearerAuth('access-token')
 @Controller({ path: 'bookings', version: '1' })
 export class BookingsController {
-  constructor(private readonly bookingsService: BookingsService) {}
+  constructor(
+    private readonly bookingsService: BookingsService,
+    private readonly proofService: DeliveryProofService,
+  ) {}
+
+  @Post('quote')
+  @Roles(Role.CUSTOMER)
+  @Throttle({ default: { limit: 40, ttl: 60_000 } })
+  async quote(@CurrentUser('sub') userId: string, @Body() dto: QuoteBookingDto) {
+    return this.bookingsService.quote(userId, dto);
+  }
 
   @Post()
   @Roles(Role.CUSTOMER, Role.DRIVER, Role.ADMIN, Role.SUPER_ADMIN)
@@ -51,8 +67,8 @@ export class BookingsController {
   }
 
   @Get(':id')
-  async getBookingById(@Param('id') id: string) {
-    return this.bookingsService.findById(id);
+  async getBookingById(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+    return this.bookingsService.findForUser(id, user.sub, user.role);
   }
 
   @Post(':id/cancel')
@@ -94,6 +110,36 @@ export class BookingsController {
     @Body() dto?: StartTripDto,
   ) {
     return this.bookingsService.startTrip(id, userId, dto?.otp);
+  }
+
+  @Post(':id/proof')
+  @Roles(Role.DRIVER)
+  @ApiOperation({ summary: 'Upload the delivery photo' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_PHOTO_BYTES, files: 1 } }))
+  uploadProof(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser('sub') userId: string,
+    @UploadedFile() file?: { buffer: Buffer },
+  ) {
+    return this.proofService.upload(id, userId, file?.buffer);
+  }
+
+  @Get(':id/proof')
+  @Roles(Role.CUSTOMER, Role.DRIVER, Role.ADMIN, Role.SUPER_ADMIN)
+  @ApiOperation({ summary: 'View the delivery photo' })
+  async proofFile(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser('sub') userId: string,
+    @CurrentUser('role') role: Role,
+    @Res() res: Response,
+  ) {
+    const isStaff = role === Role.ADMIN || role === Role.SUPER_ADMIN;
+    const fileName = await this.proofService.fileFor(id, userId, isStaff);
+    res.sendFile(fileName, {
+      root: this.proofService.directory,
+      headers: { 'Cache-Control': 'private, no-store' },
+    });
   }
 
   @Post(':id/complete')

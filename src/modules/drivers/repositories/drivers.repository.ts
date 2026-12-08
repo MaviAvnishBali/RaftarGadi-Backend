@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../database/prisma.service';
 import { DriverQueryDto } from '../dto/driver-query.dto';
+import { driverShare } from '../../../common/commission';
 
 @Injectable()
 export class DriversRepository {
@@ -58,16 +59,6 @@ export class DriversRepository {
     return this.prisma.driver.update({
       where: { id },
       data,
-    });
-  }
-
-  async createDocument(driverId: string, dto: any) {
-    return this.prisma.driverDocument.create({
-      data: {
-        driverId,
-        documentType: dto.documentType,
-        documentUrl: dto.documentUrl,
-      },
     });
   }
 
@@ -175,7 +166,8 @@ export class DriversRepository {
         : null,
     ]);
 
-    const earnings = todayBookings.reduce((sum, b) => sum + (b.finalFare || 0), 0);
+    const earnings =
+      Math.round(todayBookings.reduce((sum, b) => sum + driverShare(b.finalFare || 0, b.tollAmount || 0), 0) * 100) / 100;
 
     return {
       todayEarnings: earnings,

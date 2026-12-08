@@ -12,6 +12,8 @@ import { RedisService } from '../../../config/redis.service';
 import { ServiceableAreasService } from '../../serviceable-areas/services/serviceable-areas.service';
 import { BookingStatus } from '@prisma/client';
 import { Role } from '../../../common/enums';
+import { PricingService } from '../../pricing/services/pricing.service';
+import { randomInt } from 'crypto';
 import {
   BookingCreatedEvent,
   BookingDriverAssignedEvent,
@@ -19,6 +21,11 @@ import {
   BookingTripCompletedEvent,
   BookingCancelledEvent,
 } from '../events/booking.events';
+import { BOOKABLE_VEHICLE_TYPE } from '../../vehicles/bookable';
+import { PLATFORM_COMMISSION_PERCENT, platformCommission } from '../../../common/commission';
+import { TollService } from '../../pricing/services/toll.service';
+import { CouponsService } from '../../coupons/services/coupons.service';
+import { QuoteBookingDto } from '../dto/quote-booking.dto';
 
 @Injectable()
 export class BookingsService implements OnModuleInit, OnModuleDestroy {
@@ -31,7 +38,10 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly eventEmitter: EventEmitter2,
     private readonly redisService: RedisService,
+    private readonly pricingService: PricingService,
     @Optional() private readonly serviceableAreasService?: ServiceableAreasService,
+    @Optional() private readonly couponsService?: CouponsService,
+    @Optional() private readonly tollService?: TollService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -40,11 +50,13 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`Startup stale booking sweep error: ${err}`),
     );
 
-    // Periodic sweep every 15 seconds
+    // Periodic sweep every 15 seconds. The lock expires on its own, so with several
+    // processes running only one of them sweeps in each window.
     this.expiryInterval = setInterval(() => {
-      this.expireStaleRequestedBookings(300).catch((err) =>
-        this.logger.warn(`Periodic stale booking sweep error: ${err}`),
-      );
+      this.redisService
+        .acquireLock('sweep:booking-expiry', 14)
+        .then((won) => (won ? this.expireStaleRequestedBookings(300) : 0))
+        .catch((err) => this.logger.warn(`Periodic stale booking sweep error: ${err}`));
     }, 15000);
   }
 
@@ -66,9 +78,14 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
   ): Promise<unknown> {
     if (idempotencyKey) {
       const existing = await this.prisma.booking.findFirst({
-        where: { idempotencyKey },
+        where: { idempotencyKey, customer: { userId: customerId } },
       });
       if (existing) return existing;
+    }
+
+    const account = await this.prisma.user.findUnique({ where: { id: customerId } });
+    if (account?.phone.startsWith('g_')) {
+      throw new AppException('PHONE_REQUIRED', 'Add your phone number before booking.', 400);
     }
 
     // Strictly validate that customer pickup point falls within an active operational area
@@ -108,10 +125,10 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     }
     const effectiveCustomerId = customer ? customer.id : customerId;
 
+    const allTypes = await this.prisma.vehicleType.findMany({ where: BOOKABLE_VEHICLE_TYPE });
     let vehicleTypeId = dto.vehicleTypeId;
     if (!vehicleTypeId || !vehicleTypeId.includes('-')) {
       const vName = (dto.vehicleType || dto.vehicleTypeId || 'bike').toLowerCase();
-      const allTypes = await this.prisma.vehicleType.findMany();
       const matched = allTypes.find((vt) => {
         const n = vt.name.toLowerCase();
         if (vName.includes('bike') && (n.includes('bike') || n.includes('2-wheeler'))) return true;
@@ -120,10 +137,32 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
         if (vName.includes('truck') && (n.includes('407') || n.includes('bolero') || n.includes('truck'))) return true;
         return n.includes(vName);
       });
-      vehicleTypeId = matched ? matched.id : allTypes[0]?.id;
+      vehicleTypeId = matched?.id;
+    }
+    if (!allTypes.some((vt) => vt.id === vehicleTypeId)) {
+      throw new AppException(
+        'VEHICLE_TYPE_UNAVAILABLE',
+        'This vehicle type is not available. Please choose another.',
+        400,
+      );
     }
 
+    if (dto.paymentMethod && dto.paymentMethod !== 'CASH') {
+      throw new AppException('BAD_REQUEST', 'Online payment is not available yet. Please pay by cash.', 400);
+    }
+
+    const { fare, durationMin, tollAmount } = await this.priceTrip(vehicleTypeId!, dto);
+
     const booking = await this.prisma.$transaction(async (tx) => {
+      // A code that cannot be applied fails the booking, so nobody pays more than they were shown.
+      const promo = dto.couponCode
+        ? await this.couponsService!.reserve(tx, dto.couponCode, {
+            customerId: effectiveCustomerId,
+            amount: fare.totalFare,
+            vehicleTypeId,
+          })
+        : null;
+
       const created = await tx.booking.create({
         data: {
           bookingNumber,
@@ -138,12 +177,21 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           packageType: dto.packageType,
           packageDescription: dto.packageDescription,
           packageWeightKg: dto.packageWeightKg,
-          estimatedFare: dto.estimatedFare,
-          estimatedDistanceKm: dto.estimatedDistanceKm,
-          estimatedDurationMin: dto.estimatedDurationMin,
+          estimatedFare: this.withToll(fare.totalFare, tollAmount),
+          tollAmount,
+          baseFare: fare.baseFare,
+          distanceCharge: fare.distanceCharge,
+          timeCharge: fare.timeCharge,
+          platformFee: fare.platformFee,
+          taxAmount: fare.taxAmount,
+          estimatedDistanceKm: fare.distanceKm,
+          estimatedDurationMin: durationMin,
+          paymentMethod: 'CASH',
           status: 'REQUESTED',
           paymentStatus: 'PENDING',
           idempotencyKey,
+          discountAmount: promo?.discount ?? 0,
+          ...(promo ? { coupon: { connect: { id: promo.coupon.id } } } : {}),
         },
         include: {
           customer: { include: { user: true } },
@@ -162,7 +210,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       return created;
     });
 
-    const startOtp = Math.floor(1000 + Math.random() * 9000).toString();
+    const startOtp = randomInt(1000, 10000).toString();
     try {
       await this.redisService.client.set(
         `booking:${booking.id}:start_otp`,
@@ -188,21 +236,103 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /** The server prices the trip. The app's distance may raise it above the straight line, never below. */
+  private async priceTrip(
+    vehicleTypeId: string,
+    trip: {
+      pickupLat: number;
+      pickupLng: number;
+      dropLat: number;
+      dropLng: number;
+      estimatedDistanceKm?: number;
+      estimatedDurationMin?: number;
+    },
+  ) {
+    const distanceKm = Math.max(
+      this.straightLineKm(trip.pickupLat, trip.pickupLng, trip.dropLat, trip.dropLng),
+      trip.estimatedDistanceKm ?? 0,
+    );
+    const durationMin = Math.round(Math.max(trip.estimatedDurationMin ?? 0, (distanceKm / 24) * 60, 1));
+    const fare = await this.pricingService.calculateEstimatedFare({
+      vehicleTypeId,
+      distanceKm: Math.round(distanceKm * 100) / 100,
+      durationMin,
+    });
+    const type = this.tollService
+      ? await this.prisma.vehicleType.findUnique({ where: { id: vehicleTypeId } })
+      : null;
+    const tollAmount = this.tollService
+      ? await this.tollService.tollFor(
+          type?.tollMultiplier ?? 0,
+          { lat: trip.pickupLat, lng: trip.pickupLng },
+          { lat: trip.dropLat, lng: trip.dropLng },
+        )
+      : 0;
+    return { fare, durationMin, tollAmount };
+  }
+
+  private withToll(rideFare: number, tollAmount: number): number {
+    return Math.round((rideFare + tollAmount) * 100) / 100;
+  }
+
+  /** What booking this trip would cost the customer, with an optional promo code. */
+  async quote(userId: string, dto: QuoteBookingDto) {
+    const { fare, tollAmount } = await this.priceTrip(dto.vehicleTypeId, dto);
+    // Promo codes discount the ride only, never the toll.
+    const promo = dto.couponCode
+      ? await this.couponsService!.validateForUser(userId, dto.couponCode, fare.totalFare, dto.vehicleTypeId)
+      : null;
+    const discountAmount = promo?.discountAmount ?? 0;
+    return {
+      totalFare: this.withToll(fare.totalFare, tollAmount),
+      tollAmount,
+      discountAmount,
+      payable: this.withToll(fare.totalFare - discountAmount, tollAmount),
+      couponCode: promo?.code ?? null,
+    };
+  }
+
   async findById(id: string): Promise<unknown> {
-    const booking = (await this.bookingsRepo.findById(id)) as any;
+    const booking = await this.bookingsRepo.findById(id);
     if (!booking) throw AppException.bookingNotFound();
-    try {
-      const startOtp = await this.redisService.client.get(`booking:${id}:start_otp`);
-      return {
-        ...booking,
-        startOtp: startOtp || '1234',
-      };
-    } catch (_) {
-      return {
-        ...booking,
-        startOtp: '1234',
-      };
+    return booking;
+  }
+
+  /** What one particular user may see. The start OTP goes to the customer and staff only. */
+  async findForUser(id: string, userId: string, role: string): Promise<unknown> {
+    const booking = (await this.findById(id)) as any;
+    const isStaff = role === Role.ADMIN || role === Role.SUPER_ADMIN;
+    if (isStaff || booking.customer?.userId === userId) {
+      const startOtp = await this.redisService.client
+        .get(`booking:${booking.id}:start_otp`)
+        .catch(() => null);
+      return { ...booking, startOtp };
     }
+    if (booking.driver?.userId === userId) return booking;
+    const isOpenOffer =
+      role === Role.DRIVER && !booking.driverId && ['REQUESTED', 'SEARCHING_DRIVER'].includes(booking.status);
+    if (isOpenOffer) return { ...booking, customer: undefined };
+    throw AppException.forbidden();
+  }
+
+  private straightLineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+    const rad = (d: number) => (d * Math.PI) / 180;
+    const a =
+      Math.sin(rad(lat2 - lat1) / 2) ** 2 +
+      Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(rad(lng2 - lng1) / 2) ** 2;
+    return 2 * 6371 * Math.asin(Math.sqrt(a));
+  }
+
+  /** Compare-and-swap on status, so two concurrent requests cannot both apply. */
+  private async moveStatus(tx: any, id: string, from: string, data: Record<string, unknown>) {
+    const { count } = await tx.booking.updateMany({ where: { id, status: from }, data });
+    if (count === 0) {
+      throw new AppException('CONFLICT', 'Booking changed meanwhile. Please refresh.', HttpStatus.CONFLICT);
+    }
+    return tx.booking.findUnique({
+      where: { id },
+      include: { customer: { include: { user: true } }, driver: true, vehicleType: true },
+    });
   }
 
   async findByBookingNumber(bookingNumber: string): Promise<unknown> {
@@ -334,17 +464,9 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     this.stateMachine.validateTransition(booking.status, targetStatus);
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      const result = await tx.booking.update({
-        where: { id: bookingId },
-        data: {
-          status: targetStatus as BookingStatus,
-          ...(extraData || {}),
-        },
-        include: {
-          customer: true,
-          driver: true,
-          vehicleType: true,
-        },
+      const result = await this.moveStatus(tx, booking.id, booking.status, {
+        status: targetStatus as BookingStatus,
+        ...(extraData || {}),
       });
 
       const isValidUuid =
@@ -429,8 +551,12 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       cancelledByType === Role.ADMIN ||
       cancelledByType === Role.SUPER_ADMIN ||
       cancelledByType === 'SYSTEM';
+    const isOwner =
+      booking.customer?.userId === cancelledBy || booking.driver?.userId === cancelledBy;
+    if (!isAdmin && !isOwner) throw AppException.forbidden();
     if (isAdmin) {
-      if (booking.status === 'COMPLETED' || booking.status === 'CANCELLED') {
+      // A delivered trip is already settled; cancelling it would also free its promo.
+      if (['TRIP_COMPLETED', 'PAYMENT_PENDING', 'COMPLETED', 'CANCELLED'].includes(booking.status)) {
         throw AppException.bookingInvalidState(booking.status, 'CANCELLED');
       }
     } else if (!this.stateMachine.isCancellable(booking.status)) {
@@ -442,6 +568,31 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     else if (cancelledByType === Role.DRIVER) parsedCancelledBy = 'DRIVER';
     else if (cancelledByType === Role.ADMIN || cancelledByType === Role.SUPER_ADMIN)
       parsedCancelledBy = 'ADMIN';
+
+    if (parsedCancelledBy === 'DRIVER') {
+      if (booking.status !== 'DRIVER_ARRIVED') {
+        throw new AppException(
+          'BAD_REQUEST',
+          'Drivers can only cancel a trip after arriving at the pickup location.',
+          400,
+        );
+      }
+      const policy = await this.getWaitingPolicy(booking.vehicleTypeId);
+      const arrivedAt = booking.driverArrivedAt ? new Date(booking.driverArrivedAt).getTime() : 0;
+      if (!arrivedAt) {
+        throw new AppException('BAD_REQUEST', 'Arrival timestamp not recorded yet.', 400);
+      }
+      const requiredMs = policy.freeLoadingMinutes * 60_000;
+      const elapsedMs = Date.now() - arrivedAt;
+      if (elapsedMs < requiredMs) {
+        const remainingSec = Math.ceil((requiredMs - elapsedMs) / 1000);
+        throw new AppException(
+          'BAD_REQUEST',
+          `Free waiting time (${policy.freeLoadingMinutes} min) has not completed yet. Wait ${remainingSec}s before cancelling.`,
+          400,
+        );
+      }
+    }
 
     const updated = await this.transitionStatus(
       bookingId,
@@ -511,6 +662,9 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     });
     if (!driver || !driver.vehicle) {
       throw new AppException('BAD_REQUEST', 'Driver must have a registered vehicle to accept orders', 400);
+    }
+    if (driver.kycStatus !== 'APPROVED') {
+      throw new AppException('FORBIDDEN', 'Your documents are not approved yet', 403);
     }
     if (!driver.isAvailable || driver.status !== 'ONLINE') {
       throw new AppException('BAD_REQUEST', 'Driver is not available to accept orders', 400);
@@ -614,11 +768,50 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const booking = (await this.findById(bookingId)) as any;
     if (!booking) throw new AppException('NOT_FOUND', 'Booking not found', 404);
-    if (driver && booking.driverId !== driver.id && booking.driverId !== userId) {
+    if (!driver || booking.driverId !== driver.id) {
       throw AppException.forbidden();
     }
 
-    return this.transitionStatus(bookingId, 'DRIVER_ARRIVED', userId, 'Driver arrived at pickup');
+    const updated = await this.transitionStatus(
+      bookingId,
+      'DRIVER_ARRIVED',
+      userId,
+      'Driver arrived at pickup',
+      undefined,
+      { driverArrivedAt: new Date() },
+    );
+    const policy = await this.getWaitingPolicy(booking.vehicleTypeId);
+    return {
+      ...(updated as Record<string, unknown>),
+      freeLoadingMinutes: policy.freeLoadingMinutes,
+      freeUnloadingMinutes: policy.freeUnloadingMinutes,
+      waitingChargePerMin: policy.waitingChargePerMin,
+    };
+  }
+
+  private async getWaitingPolicy(vehicleTypeId?: string): Promise<{
+    freeLoadingMinutes: number;
+    freeUnloadingMinutes: number;
+    waitingChargePerMin: number;
+  }> {
+    if (vehicleTypeId) {
+      const rule = await this.prisma.pricingRule.findFirst({
+        where: { vehicleTypeId, isActive: true },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (rule) {
+        return {
+          freeLoadingMinutes: rule.freeLoadingMinutes,
+          freeUnloadingMinutes: rule.freeUnloadingMinutes,
+          waitingChargePerMin: rule.waitingChargePerMin,
+        };
+      }
+    }
+    return {
+      freeLoadingMinutes: 15,
+      freeUnloadingMinutes: 15,
+      waitingChargePerMin: 2,
+    };
   }
 
   async startTrip(bookingId: string, userId: string, otp?: string): Promise<unknown> {
@@ -626,7 +819,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const booking = (await this.findById(bookingId)) as any;
     if (!booking) throw new AppException('NOT_FOUND', 'Booking not found', 404);
-    if (driver && booking.driverId !== driver.id && booking.driverId !== userId) {
+    if (!driver || booking.driverId !== driver.id) {
       throw AppException.forbidden();
     }
 
@@ -646,28 +839,23 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       throw new AppException('BAD_REQUEST', 'Trip start OTP has expired or was not generated. Please request a new OTP.', 400);
     }
 
+    const attemptsKey = `booking:${bookingId}:otp_attempts`;
+    const attempts = await this.redisService.client.incr(attemptsKey);
+    if (attempts === 1) await this.redisService.client.expire(attemptsKey, 900);
+    if (attempts > 5) {
+      throw new AppException('ERROR', 'Too many wrong OTPs. Try again in 15 minutes.', 429);
+    }
+
     if (otp.trim() !== cachedOtp.trim()) {
       throw new AppException('BAD_REQUEST', 'Invalid start trip OTP provided. Please verify with customer.', 400);
     }
 
-    // Purge OTP from Redis immediately upon successful verification to prevent replay
-    try {
-      await this.redisService.client.del(`booking:${bookingId}:start_otp`);
-    } catch (_) {}
-
     this.stateMachine.validateTransition(booking.status, 'TRIP_STARTED');
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      const result = await tx.booking.update({
-        where: { id: bookingId },
-        data: {
-          status: 'TRIP_STARTED',
-          tripStartedAt: new Date(),
-        },
-        include: {
-          customer: { include: { user: true } },
-          vehicleType: true,
-        },
+      const result = await this.moveStatus(tx, booking.id, booking.status, {
+        status: 'TRIP_STARTED',
+        tripStartedAt: new Date(),
       });
 
       await tx.bookingStatusHistory.create({
@@ -681,6 +869,9 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
 
       return result;
     });
+
+    // Consumed once the trip has really started.
+    await this.redisService.client.del(`booking:${bookingId}:start_otp`).catch(() => undefined);
 
     this.eventEmitter.emit('booking.trip_started', new BookingTripStartedEvent(bookingId));
     this.eventEmitter.emit('booking.status', {
@@ -701,31 +892,39 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const booking = (await this.findById(bookingId)) as any;
     if (!booking) throw new AppException('NOT_FOUND', 'Booking not found', 404);
-    const resolvedDriverId = driver ? driver.id : booking.driverId;
-    if (driver && booking.driverId !== driver.id && booking.driverId !== userId) {
+    if (!driver || booking.driverId !== driver.id) {
       throw AppException.forbidden();
     }
+    const resolvedDriverId = driver.id;
 
     this.stateMachine.validateTransition(booking.status, 'TRIP_COMPLETED');
+    if (!booking.proofPhoto) {
+      throw new AppException('PROOF_REQUIRED', 'Add a delivery photo before completing.', 400);
+    }
 
-    const finalFare = booking.estimatedFare || (actualDistanceKm * 15 + actualDurationMin * 2);
+    const policy = await this.getWaitingPolicy(booking.vehicleTypeId);
+    let waitingCharge = 0;
+    if (booking.driverArrivedAt && booking.tripStartedAt) {
+      const waitMin =
+        (new Date(booking.tripStartedAt).getTime() - new Date(booking.driverArrivedAt).getTime()) /
+        60_000;
+      const overageMin = Math.max(0, Math.floor(waitMin - policy.freeLoadingMinutes));
+      waitingCharge = Math.round(overageMin * policy.waitingChargePerMin * 100) / 100;
+    }
+
+    const baseTotal = booking.estimatedFare || (actualDistanceKm * 15 + actualDurationMin * 2);
+    const finalFare = Math.round((baseTotal + waitingCharge) * 100) / 100;
     const resolvedPaymentStatus = booking.paymentStatus === 'SUCCESS' ? 'SUCCESS' : 'PENDING';
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      const result = await tx.booking.update({
-        where: { id: bookingId },
-        data: {
-          status: 'TRIP_COMPLETED',
-          tripCompletedAt: new Date(),
-          actualDistanceKm,
-          actualDurationMin,
-          finalFare,
-          paymentStatus: resolvedPaymentStatus,
-        },
-        include: {
-          customer: { include: { user: true } },
-          vehicleType: true,
-        },
+      const result = await this.moveStatus(tx, booking.id, booking.status, {
+        status: 'TRIP_COMPLETED',
+        tripCompletedAt: new Date(),
+        actualDistanceKm,
+        actualDurationMin: Math.round(actualDurationMin),
+        timeCharge: (booking.timeCharge || 0) + waitingCharge,
+        finalFare,
+        paymentStatus: resolvedPaymentStatus,
       });
 
       await tx.bookingStatusHistory.create({
@@ -746,9 +945,13 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           },
         });
 
-        // Credit driver wallet with net earning after 15% platform commission
-        const commissionPercent = 15;
-        const driverEarning = Math.round(finalFare * (1 - commissionPercent / 100) * 100) / 100;
+        // Cash: the driver already holds the fare, so they owe the 15% commission.
+        // Otherwise the platform holds it and owes the driver the other 85%.
+        const commissionPercent = PLATFORM_COMMISSION_PERCENT;
+        const isCash = !booking.paymentMethod || booking.paymentMethod === 'CASH';
+        const commission = platformCommission(finalFare, booking.tollAmount || 0);
+        const driverEarning = Math.round((finalFare - commission) * 100) / 100;
+        const walletDelta = isCash ? -commission : driverEarning;
 
         let wallet = await tx.driverWallet.findUnique({ where: { driverId: resolvedDriverId } });
         if (!wallet) {
@@ -760,7 +963,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
         const updatedWallet = await tx.driverWallet.update({
           where: { id: wallet.id },
           data: {
-            balance: { increment: driverEarning },
+            balance: { increment: walletDelta },
             totalEarned: { increment: driverEarning },
           },
         });
@@ -768,13 +971,35 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
         await tx.walletTransaction.create({
           data: {
             walletId: wallet.id,
-            type: 'TRIP_EARNING',
-            amount: driverEarning,
+            type: isCash ? 'PLATFORM_COMMISSION' : 'TRIP_EARNING',
+            amount: walletDelta,
             balanceAfter: updatedWallet.balance,
-            description: `Trip Earning (after ${commissionPercent}% platform commission) - #${booking.bookingNumber}`,
+            description: isCash
+              ? `${commissionPercent}% commission on cash trip - #${booking.bookingNumber}`
+              : `Trip Earning (after ${commissionPercent}% platform commission) - #${booking.bookingNumber}`,
             referenceId: bookingId,
           },
         });
+
+        // The customer pays less in cash on a promo trip; credit the driver the difference.
+        const discount = Math.min(booking.discountAmount || 0, finalFare);
+        if (isCash && discount > 0) {
+          const credited = await tx.driverWallet.update({
+            where: { id: wallet.id },
+            data: { balance: { increment: discount } },
+          });
+          await tx.walletTransaction.create({
+            data: {
+              walletId: wallet.id,
+              type: 'ADJUSTMENT',
+              amount: discount,
+              balanceAfter: credited.balance,
+              description: `Promo discount paid by Raftar Gaddi - #${booking.bookingNumber}`,
+              referenceId: bookingId,
+              idempotencyKey: `promo:${bookingId}`,
+            },
+          });
+        }
       }
 
       return result;
@@ -793,6 +1018,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async simulateOrder(userId: string): Promise<unknown> {
+    if (process.env.NODE_ENV === 'production') throw AppException.forbidden();
     const driver = await this.prisma.driver.findUnique({
       where: { userId },
       include: { vehicle: { include: { vehicleType: true } } },
@@ -874,7 +1100,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
-    const startOtp = Math.floor(1000 + Math.random() * 9000).toString();
+    const startOtp = randomInt(1000, 10000).toString();
     try {
       await this.redisService.client.set(
         `booking:${booking.id}:start_otp`,

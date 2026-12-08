@@ -74,15 +74,26 @@ export class CustomersRepository {
           where,
           skip,
           take: limit,
-          include: { user: true },
+          include: {
+            user: true,
+            _count: {
+              select: {
+                bookings: {
+                  where: { status: { in: ['TRIP_COMPLETED', 'PAYMENT_PENDING', 'COMPLETED'] } },
+                },
+              },
+            },
+          },
           orderBy: { createdAt: 'desc' },
         }),
         this.prisma.customer.count({ where }),
       ]);
 
+      const rows = items.map((c) => ({ ...c, totalBookings: c._count.bookings }));
+
       return {
-        items,
-        data: items,
+        items: rows,
+        data: rows,
         total,
         page,
         limit,

@@ -16,6 +16,13 @@ import { QUEUE_NAMES } from './constants';
           port: configService.get('REDIS_PORT', 6379),
           password: configService.get('REDIS_PASSWORD') || undefined,
         },
+        // Finished jobs are pruned so Redis memory stays bounded.
+        defaultJobOptions: {
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 1000 },
+          removeOnComplete: { age: 3600, count: 1000 },
+          removeOnFail: { age: 7 * 86400, count: 5000 },
+        },
       }),
       inject: [ConfigService],
     }),

@@ -55,3 +55,6 @@ tmp/
 temp/
 .tempmediaStorage/
 scratch/
+
+# Driver identity documents
+uploads/

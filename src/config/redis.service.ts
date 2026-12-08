@@ -14,13 +14,8 @@ export class RedisService implements OnModuleDestroy {
       password: this.configService.get<string>('REDIS_PASSWORD') || undefined,
       db: this.configService.get<number>('REDIS_DB', 0),
       maxRetriesPerRequest: 3,
-      retryStrategy: (times: number) => {
-        if (times > 3) {
-          this.logger.error('Redis connection failed after 3 retries');
-          return null;
-        }
-        return Math.min(times * 200, 2000);
-      },
+      // Never give up: returning null here would leave the client dead until a restart.
+      retryStrategy: (times: number) => Math.min(times * 200, 2000),
     });
 
     this.client.on('connect', () => this.logger.log('Redis connected'));
@@ -28,7 +23,7 @@ export class RedisService implements OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
-    await this.client.quit();
+    await this.client.quit().catch(() => this.client.disconnect());
   }
 
   // ─── Key-Value Operations ───────────────────────────

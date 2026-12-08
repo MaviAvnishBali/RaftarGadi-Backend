@@ -1,4 +1,6 @@
-import { IsEnum, IsNumber, IsOptional, IsString, IsDateString, IsInt, Min } from 'class-validator';
+import {
+  IsArray, IsBoolean, IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, IsUUID, Matches, Min,
+} from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export enum DiscountType {
@@ -7,44 +9,70 @@ export enum DiscountType {
 }
 
 export class CreateCouponDto {
-  @ApiProperty({ example: 'SUMMER20' })
-  @IsString()
+  @ApiProperty({ example: 'FIRSTRIDE' })
+  @Matches(/^[A-Za-z0-9]{3,20}$/, { message: 'Code must be 3-20 letters or numbers' })
   code!: string;
 
-  @ApiPropertyOptional({ example: 'Summer discount' })
+  @ApiPropertyOptional()
   @IsOptional()
   @IsString()
   description?: string;
 
-  @ApiProperty({ enum: DiscountType, example: DiscountType.PERCENTAGE })
+  @ApiProperty({ enum: DiscountType })
   @IsEnum(DiscountType)
   discountType!: DiscountType;
 
-  @ApiProperty({ example: 20 })
+  @ApiProperty({ example: 100 })
   @IsNumber()
-  @Min(0)
+  @Min(1)
   discountValue!: number;
 
-  @ApiPropertyOptional({ example: 100 })
+  @ApiPropertyOptional({ description: 'Required for percentage offers' })
   @IsOptional()
   @IsNumber()
+  @Min(1)
   maxDiscount?: number;
 
-  @ApiPropertyOptional({ example: 50 })
+  @ApiPropertyOptional()
   @IsOptional()
   @IsNumber()
+  @Min(0)
   minBookingAmount?: number;
 
-  @ApiPropertyOptional({ example: 100 })
+  @ApiPropertyOptional({ description: 'Uses across all customers' })
   @IsOptional()
   @IsInt()
+  @Min(1)
   maxUses?: number;
 
-  @ApiProperty({ example: '2023-01-01T00:00:00Z' })
-  @IsDateString()
-  validFrom!: Date;
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  perCustomerLimit?: number;
 
-  @ApiProperty({ example: '2023-12-31T23:59:59Z' })
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  firstRideOnly?: boolean;
+
+  @ApiPropertyOptional({ description: 'Total money the offer may give away' })
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  budget?: number;
+
+  @ApiPropertyOptional({ description: 'Empty means every vehicle type' })
+  @IsOptional()
+  @IsArray()
+  @IsUUID('all', { each: true })
+  vehicleTypeIds?: string[];
+
+  @ApiProperty()
   @IsDateString()
-  validTo!: Date;
+  validFrom!: string;
+
+  @ApiProperty()
+  @IsDateString()
+  validTo!: string;
 }
